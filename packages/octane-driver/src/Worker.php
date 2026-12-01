@@ -838,13 +838,14 @@ final class Worker
             $headers[$name] = implode(', ', $values);
         }
 
+        // Multiple Set-Cookie values cannot be comma-joined: Expires= dates
+        // contain commas. Use LF so rearm-server can emit separate headers.
+        $setCookies = [];
         foreach ($response->headers->getCookies() as $cookie) {
-            $cookieLine = (string) $cookie;
-            if (isset($headers['Set-Cookie'])) {
-                $headers['Set-Cookie'] .= ', '.$cookieLine;
-            } else {
-                $headers['Set-Cookie'] = $cookieLine;
-            }
+            $setCookies[] = (string) $cookie;
+        }
+        if ($setCookies !== []) {
+            $headers['Set-Cookie'] = implode("\n", $setCookies);
         }
 
         $body = $response->getContent();

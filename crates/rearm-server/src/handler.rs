@@ -182,10 +182,23 @@ fn take_defer_ms(headers: &mut HashMap<String, String>, defer_max_ms: u64) -> Op
 }
 
 fn header_map_to_string_map(headers: &HeaderMap) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, String> = HashMap::new();
     for (name, value) in headers.iter() {
-        if let Ok(v) = value.to_str() {
-            map.insert(name.as_str().to_string(), v.to_string());
+        let Ok(v) = value.to_str() else {
+            continue;
+        };
+        let key = name.as_str();
+        if let Some(existing) = map.get_mut(key) {
+            // Cookie is the only common request header that may repeat; join
+            // with "; " so PHP still sees one Cookie header.
+            if key.eq_ignore_ascii_case("cookie") {
+                existing.push_str("; ");
+                existing.push_str(v);
+            } else {
+                *existing = v.to_string();
+            }
+        } else {
+            map.insert(key.to_string(), v.to_string());
         }
     }
     map
@@ -198,14 +211,24 @@ fn php_response_to_http(
 ) -> Response {
     let mut headers = HeaderMap::new();
     for (k, v) in &php.headers {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            let lower = k.to_ascii_lowercase();
-            if lower == "transfer-encoding" || lower == "connection" {
-                continue;
+        let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
+            continue;
+        };
+        let lower = k.to_ascii_lowercase();
+        if lower == "transfer-encoding" || lower == "connection" {
+            continue;
+        }
+        // PHP packs multiple Set-Cookie lines with LF (comma is illegal because
+        // of Expires= dates). Emit one HTTP header per cookie.
+        if lower == "set-cookie" {
+            for line in v.split('\n').filter(|s| !s.is_empty()) {
+                if let Ok(value) = HeaderValue::from_str(line) {
+                    headers.append(header::SET_COOKIE, value);
+                }
             }
+            continue;
+        }
+        if let Ok(value) = HeaderValue::from_str(v) {
             headers.append(name, value);
         }
     }
@@ -238,4 +261,56 @@ pub async fn axum_entry(State(state): State<AppState>, req: Request<Body>) -> Re
         .map(|ConnectInfo(addr)| addr.to_string())
         .unwrap_or_else(|| "0.0.0.0:0".into());
     handle_request(state, remote, req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rearm_protocol::ResponseFrame;
+
+    #[test]
+    fn set_cookie_lines_become_separate_headers() {
+        let mut php_headers = HashMap::new();
+        php_headers.insert(
+            "Set-Cookie".into(),
+            "XSRF-TOKEN=abc; path=/; expires=Wed, 21 Oct 2026 07:28:00 GMT\n\
+             laravel_session=xyz; path=/; httponly; samesite=lax"
+                .into(),
+        );
+        php_headers.insert("Content-Type".into(), "text/html".into());
+
+        let res = php_response_to_http(
+            CompressMode::Off,
+            &HeaderMap::new(),
+            ResponseFrame {
+                status: 200,
+                headers: php_headers,
+                body: b"ok".to_vec(),
+            },
+        );
+
+        let cookies: Vec<_> = res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies.len(), 2);
+        assert!(cookies[0].starts_with("XSRF-TOKEN=abc"));
+        assert!(cookies[0].contains("Wed, 21 Oct 2026"));
+        assert!(cookies[1].starts_with("laravel_session=xyz"));
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html"
+        );
+    }
+
+    #[test]
+    fn repeated_cookie_headers_are_joined() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, HeaderValue::from_static("a=1"));
+        headers.append(header::COOKIE, HeaderValue::from_static("b=2"));
+        let map = header_map_to_string_map(&headers);
+        assert_eq!(map.get("cookie").unwrap(), "a=1; b=2");
+    }
 }
