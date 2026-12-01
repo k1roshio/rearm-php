@@ -45,6 +45,10 @@ RUN { \
       echo 'opcache.preload_user=root'; \
     } > /usr/local/etc/php/conf.d/opcache-recommended.ini
 
+# Fork-safe CLI: JIT off + ffi.enable=true (hardCloseFds after pcntl_fork).
+COPY docker/rearm/zz-disable-jit-for-fork.ini /usr/local/etc/php/conf.d/zz-disable-jit-for-fork.ini
+COPY docker/rearm/zz-ffi-for-fork.ini /usr/local/etc/php/conf.d/zz-ffi-for-fork.ini
+
 COPY --from=builder /src/target/release/rearm-server /usr/local/bin/rearm-server
 RUN chmod +x /usr/local/bin/rearm-server
 
