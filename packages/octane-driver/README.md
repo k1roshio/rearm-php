@@ -1,6 +1,6 @@
 # k1roshio/octane-driver-rearm
 
-Laravel 12 / PHP 8.5 Octane worker that speaks Rearm’s length-prefixed MessagePack protocol over a Unix domain socket.
+Laravel 12 / PHP 8.3+ Octane worker that speaks Rearm’s length-prefixed MessagePack protocol over a Unix domain socket.
 
 The Rust `rearm-server` binary is the real process supervisor. This package:
 

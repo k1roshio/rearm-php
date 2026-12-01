@@ -16,7 +16,7 @@ You do **not** vendor this monorepo into the app. Install the Composer package a
 | Requirement | Notes |
 |-------------|--------|
 | **OS** | Linux or WSL2 (Unix domain sockets). Native Windows PHP is not supported. |
-| **PHP** | **8.5+** with **`ext-pcntl`** and **`ext-sockets`** (declared in `composer.json`) |
+| **PHP** | **8.3+** with **`ext-pcntl`** and **`ext-sockets`** (declared in `composer.json`) |
 | **Optional** | **`ext-ffi`** — recommended when `REARM_FORK_SCALE=true` (default) |
 | **Laravel** | 12.x + [`laravel/octane`](https://github.com/laravel/octane) ^2 |
 | **App code** | Standard Laravel / Octane request lifecycle. Swoole-only APIs (`Coroutine`, `go()`, Swoole tables/websockets) will not work. |
@@ -448,7 +448,7 @@ Ensure `bin/rearm-server` is installed (or `REARM_BIN` is set) and the service u
 
 ## 9. Deploy checklist
 
-- [ ] Linux/WSL host with PHP 8.5+, `pcntl`, `sockets` (+ `ffi` if fork scale)
+- [ ] Linux/WSL host with PHP 8.3+, `pcntl`, `sockets` (+ `ffi` if fork scale)
 - [ ] `composer require k1roshio/octane-driver-rearm`
 - [ ] `php artisan rearm:install-binary` (or custom `REARM_BIN`)
 - [ ] `config/octane.php` → `'server' => 'rearm'` + `'rearm' => […]`

@@ -1,6 +1,6 @@
 # Rearm
 
-Rust application server for Laravel 12 (PHP 8.5+): HTTP/1.1 + optional HTTP/3, Brotli, multipart uploads, long-lived PHP workers, elastic pools, and fork-based scale-up.
+Rust application server for Laravel 12 (PHP 8.3+): HTTP/1.1 + optional HTTP/3, Brotli, multipart uploads, long-lived PHP workers, elastic pools, and fork-based scale-up.
 
 ## Layout
 
@@ -15,7 +15,7 @@ Rust application server for Laravel 12 (PHP 8.5+): HTTP/1.1 + optional HTTP/3, B
 ## Requirements
 
 - Rust (stable) to build the server, **or** Docker
-- PHP 8.5+ with `pcntl`, `sockets` (and `ffi` if using fork scale)
+- PHP 8.3+ with `pcntl`, `sockets` (and `ffi` if using fork scale)
 - A Laravel 12 app with [`laravel/octane`](https://github.com/laravel/octane)
 
 ## Quick start (Composer package)
