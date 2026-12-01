@@ -80,7 +80,9 @@ final class Worker
                 }
 
                 stream_set_blocking($connection, true);
-                stream_set_timeout($connection, 60);
+                // Keep-alive UDS: do not idle-timeout the Rust connection (default
+                // socket timeout closes it and triggers Broken-pipe worker restarts).
+                stream_set_timeout($connection, PHP_INT_MAX);
                 stream_set_write_buffer($connection, 0);
 
                 try {
@@ -542,7 +544,8 @@ final class Worker
                 }
 
                 stream_set_blocking($connection, true);
-                stream_set_timeout($connection, 60);
+                // Keep-alive UDS: do not idle-timeout the Rust connection.
+                stream_set_timeout($connection, PHP_INT_MAX);
                 stream_set_write_buffer($connection, 0);
 
                 try {

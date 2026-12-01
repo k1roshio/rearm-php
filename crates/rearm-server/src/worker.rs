@@ -185,6 +185,15 @@ impl Worker {
                     ));
                 }
             }
+            if let Some(pid) = self.forked_pid {
+                if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                    self.forked_pid = None;
+                    return Err(anyhow!(
+                        "forked worker {} pid {pid} exited during connect",
+                        self.id
+                    ));
+                }
+            }
 
             match UnixStream::connect(&self.sock_path).await {
                 Ok(stream) => {
@@ -211,25 +220,51 @@ impl Worker {
         if self.stream.is_some() {
             return Ok(());
         }
-        if self.child.is_none()
-            || self
-                .child
-                .as_mut()
-                .and_then(|c| c.try_wait().ok().flatten())
-                .is_some()
-        {
-            self.start().await?;
-            return Ok(());
+
+        // Reap exited Child handles so is_alive() does not lie via a stale pid.
+        if let Some(child) = self.child.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.child = None;
+            }
         }
-        #[cfg(unix)]
-        {
-            self.connect_with_retry(Duration::from_secs(5)).await
+
+        // Forked or cold-spawned: if the PHP process is still up, just reattach
+        // to its listen socket (idle disconnect / Broken pipe). Only start()
+        // when the process is actually gone.
+        if self.is_alive() {
+            #[cfg(unix)]
+            {
+                return self.connect_with_retry(Duration::from_secs(5)).await;
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(anyhow!(
+                    "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
+                ));
+            }
         }
-        #[cfg(not(unix))]
-        {
-            Err(anyhow!(
-                "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
-            ))
+
+        self.start().await
+    }
+
+    /// Drop the TCP/UDS stream and try to reattach to the same PHP process.
+    /// Falls back to a full restart only when reconnect fails (process gone).
+    async fn recover_stream(&mut self, reason: &str, err: &anyhow::Error) -> Result<()> {
+        warn!(worker = self.id, %err, "{reason}; reconnecting");
+        self.stream = None;
+        match self.ensure_connected().await {
+            Ok(()) => {
+                info!(worker = self.id, "reconnected to PHP worker without restart");
+                Ok(())
+            }
+            Err(reconnect_err) => {
+                warn!(
+                    worker = self.id,
+                    error = %reconnect_err,
+                    "reconnect failed; restarting worker"
+                );
+                self.restart().await
+            }
         }
     }
 
@@ -246,12 +281,11 @@ impl Worker {
                 .as_mut()
                 .ok_or_else(|| anyhow!("worker {} has no stream", self.id))?;
             if let Err(err) = write_request(stream, request).await {
-                warn!(worker = self.id, %err, "write failed; restarting worker");
-                self.restart().await?;
+                self.recover_stream("write failed", &err).await?;
                 let stream = self
                     .stream
                     .as_mut()
-                    .ok_or_else(|| anyhow!("worker {} restart failed", self.id))?;
+                    .ok_or_else(|| anyhow!("worker {} recover failed", self.id))?;
                 write_request(stream, request).await?;
             }
         }
@@ -265,10 +299,8 @@ impl Worker {
         {
             Ok(r) => r,
             Err(err) => {
-                warn!(worker = self.id, error = %err, "read failed; restarting worker");
-                // Drop the broken stream; restart so the next request gets a live PHP.
-                self.stream = None;
-                let _ = self.restart().await;
+                // Current request is lost; heal the stream for the next one.
+                let _ = self.recover_stream("read failed", &err).await;
                 return Err(err);
             }
         };
