@@ -475,13 +475,13 @@ impl PoolInner {
         use crate::donor::ApplyResult;
         let expected = format!("{}:", self.name);
         let Some(id_str) = slot_key.strip_prefix(&expected) else {
-            return ApplyResult::StaleGeneration;
+            return ApplyResult::NotMyPool;
         };
         let Ok(id) = id_str.parse::<usize>() else {
-            return ApplyResult::StaleGeneration;
+            return ApplyResult::NotMyPool;
         };
         if id >= self.slots.len() {
-            return ApplyResult::StaleGeneration;
+            return ApplyResult::OwnerMissing;
         }
         let mut worker = self.slots[id].lock().await;
         if !outcome.allows_cold_fallback() {
@@ -498,6 +498,9 @@ impl PoolInner {
 
         match worker.begin_remote_terminal_cleanup(op, gen, outcome) {
             ApplyResult::StaleGeneration => return ApplyResult::StaleGeneration,
+            ApplyResult::OwnerMissing | ApplyResult::NotMyPool => {
+                return ApplyResult::OwnerMissing;
+            }
             ApplyResult::AlreadyApplied => {
                 self.apply_worker_outcome(id, &worker);
                 self.signal_wake();
@@ -1737,7 +1740,7 @@ impl PoolSet {
             let weak = weak.clone();
             Box::pin(async move {
                 let Some(inner) = weak.upgrade() else {
-                    return crate::donor::ApplyResult::StaleGeneration;
+                    return crate::donor::ApplyResult::OwnerMissing;
                 };
                 inner
                     .apply_abandoned_fork(&slot_key, gen, &op, outcome)

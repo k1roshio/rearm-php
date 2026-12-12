@@ -61,6 +61,8 @@ pub struct Worker {
     /// Remote Abort/NeverCreated proved; local kill/reap still pending.
     /// Keeps `fork_op` + generation so cancelled local reap can retry apply.
     remote_terminal: Option<RemoteTerminalProof>,
+    /// Bounded last successfully applied terminal (op, generation) for replay.
+    last_applied_fork: Option<(String, u64)>,
     /// Scheduler start incarnation for this attempt (pool:slot:generation).
     pub start_generation: u64,
     pub stream: Option<WorkerStream>,
@@ -107,6 +109,7 @@ impl Worker {
             fork_resolving: false,
             fork_op: None,
             remote_terminal: None,
+            last_applied_fork: None,
             start_generation: 0,
             stream: None,
             requests_handled: 0,
@@ -403,6 +406,13 @@ impl Worker {
         expected_gen: u64,
         outcome: crate::donor::ForkOutcome,
     ) -> crate::donor::ApplyResult {
+        if self
+            .last_applied_fork
+            .as_ref()
+            .is_some_and(|(op, gen)| op == expected_op && *gen == expected_gen)
+        {
+            return crate::donor::ApplyResult::AlreadyApplied;
+        }
         if self.start_generation != expected_gen {
             return crate::donor::ApplyResult::StaleGeneration;
         }
@@ -436,15 +446,17 @@ impl Worker {
         &mut self,
         expected_op: &str,
     ) -> Result<crate::donor::ApplyResult> {
-        let Some(rt) = self.remote_terminal.as_ref() else {
-            if self.fork_op.is_none()
-                && !self.fork_resolving
-                && !self.quarantined
-                && self.remote_terminal.is_none()
-            {
-                return Ok(crate::donor::ApplyResult::AlreadyApplied);
-            }
-            return Ok(crate::donor::ApplyResult::StaleGeneration);
+        if self
+            .last_applied_fork
+            .as_ref()
+            .is_some_and(|(op, _)| op == expected_op)
+            && self.remote_terminal.is_none()
+            && self.fork_op.is_none()
+        {
+            return Ok(crate::donor::ApplyResult::AlreadyApplied);
+        }
+        let Some(rt) = self.remote_terminal.clone() else {
+            return Ok(crate::donor::ApplyResult::OwnerMissing);
         };
         if rt.op != expected_op {
             return Ok(crate::donor::ApplyResult::StaleGeneration);
@@ -453,6 +465,7 @@ impl Worker {
         if self.registration.is_none() && self.child.is_none() {
             self.forked_pid = None;
             self.clear_failed_attach();
+            self.last_applied_fork = Some((rt.op, rt.generation));
             return Ok(crate::donor::ApplyResult::Applied);
         }
         if let Err(err) = self.force_kill_and_reap().await {
@@ -462,6 +475,7 @@ impl Worker {
             return Err(err);
         }
         self.clear_failed_attach();
+        self.last_applied_fork = Some((rt.op, rt.generation));
         Ok(crate::donor::ApplyResult::Applied)
     }
 

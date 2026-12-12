@@ -33,7 +33,11 @@ pub enum ApplyResult {
     Applied,
     /// Same op already fully applied (idempotent retry).
     AlreadyApplied,
-    /// Slot/gen/op no longer match — keep durable proof elsewhere.
+    /// This pool is not the owner of `slot_key` (try next applier).
+    NotMyPool,
+    /// Matching slot gone / Weak dropped — not proof of cleanup.
+    OwnerMissing,
+    /// Generation or op token mismatch on the owning slot.
     StaleGeneration,
     /// Token matched but local cleanup incomplete; retry apply later.
     Retry,
@@ -41,6 +45,11 @@ pub enum ApplyResult {
 
 impl ApplyResult {
     pub fn capacity_restored(self) -> bool {
+        matches!(self, Self::Applied | Self::AlreadyApplied)
+    }
+
+    /// Only these allow retiring the donor pending ledger.
+    fn allows_pending_retire(self) -> bool {
         matches!(self, Self::Applied | Self::AlreadyApplied)
     }
 }
@@ -109,6 +118,49 @@ impl Drop for ForkOpGuard {
     }
 }
 
+/// RAII: Resolving → Abandoned if supervisor claim is cancelled before terminal retire.
+struct ResolvingClaimGuard {
+    pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
+    wake: Arc<Notify>,
+    operation_id: String,
+    armed: bool,
+}
+
+impl ResolvingClaimGuard {
+    fn arm(
+        pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
+        wake: Arc<Notify>,
+        operation_id: String,
+    ) -> Self {
+        Self {
+            pending,
+            wake,
+            operation_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ResolvingClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pending.get_mut(&self.operation_id) {
+            if p.phase == OpPhase::Resolving {
+                p.phase = OpPhase::Abandoned;
+                drop(pending);
+                self.wake.notify_one();
+            }
+        }
+    }
+}
+
 /// Terminal / intermediate outcomes for one fork operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForkOutcome {
@@ -157,9 +209,13 @@ struct PendingFork {
     #[allow(dead_code)]
     child_pid: Option<u32>,
     /// Wall clock for backlog metrics (not Abort eligibility).
-    #[allow(dead_code)]
     created_at: Instant,
     phase: OpPhase,
+    /// Cached remote terminal — skip re-Abort; only retry local apply.
+    terminal_proof: Option<ForkOutcome>,
+    /// Fair retry scheduling.
+    next_retry_at: Instant,
+    attempts: u32,
 }
 
 /// Process-wide donor used by every WorkerPool (short and long).
@@ -168,7 +224,7 @@ pub struct DonorHandle {
     inner: Arc<Mutex<Worker>>,
     /// True when this process successfully booted a fork-capable donor.
     effective: Arc<AtomicBool>,
-    /// Set on shutdown — supervisor drains then exits; independent of admission.
+    /// Cooperative cancel for live `fork_into` + supervisor exit signal.
     shutting_down: Arc<AtomicBool>,
     fork_ops: Arc<AtomicU64>,
     fork_fallbacks: Arc<AtomicU64>,
@@ -178,9 +234,11 @@ pub struct DonorHandle {
     pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
     /// Pool/slot appliers registered after pools boot (short + long).
     appliers: Arc<StdMutex<Vec<ForkOutcomeApplier>>>,
-    /// Wakes supervisor on abandon / shutdown.
+    /// Wakes supervisor on abandon / shutdown / owner quiesce.
     wake: Arc<Notify>,
-    /// Supervisor task — awaited on shutdown (not cloned into work paths).
+    /// Wakes shutdown waiter when Active count hits zero.
+    owners_idle: Arc<Notify>,
+    /// Supervisor JoinHandle — only taken/aborted on shutdown (not held by task clone).
     reconciler: Arc<StdMutex<Option<JoinHandle<()>>>>,
 }
 
@@ -356,6 +414,7 @@ impl DonorHandle {
             pending: Arc::new(StdMutex::new(HashMap::new())),
             appliers: Arc::new(StdMutex::new(Vec::new())),
             wake: Arc::new(Notify::new()),
+            owners_idle: Arc::new(Notify::new()),
             reconciler: Arc::new(StdMutex::new(None)),
         };
         if let Err(err) = handle.negotiate_hello().await {
@@ -413,52 +472,46 @@ impl DonorHandle {
                     gen = p.slot_generation,
                     "fork op abandoned to supervisor"
                 );
+                let active_left = pending.values().any(|x| x.phase == OpPhase::Active);
                 drop(pending);
                 self.wake.notify_one();
+                if !active_left {
+                    self.owners_idle.notify_waiters();
+                }
             }
         }
     }
 
-    /// Shutdown: force-transfer every Active owner to Abandoned.
-    fn abandon_all_active(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let mut n = 0usize;
-        for p in pending.values_mut() {
-            if p.phase == OpPhase::Active {
-                p.phase = OpPhase::Abandoned;
-                n += 1;
-            }
-        }
-        if n > 0 {
-            warn!(
-                count = n,
-                "shutdown abandoned active fork ops to supervisor"
-            );
-            drop(pending);
-            self.wake.notify_waiters();
-        }
-    }
-
-    /// Claim one Abandoned op for exclusive reconcile (Abandoned → Resolving).
-    /// Prefers oldest `created_at` for fairness.
+    /// Claim one due Abandoned op (Abandoned → Resolving). Fair: oldest due first.
     fn claim_abandoned(&self) -> Option<(String, PendingFork)> {
+        let now = Instant::now();
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let key = pending
             .iter()
-            .filter(|(_, p)| p.phase == OpPhase::Abandoned)
-            .min_by_key(|(_, p)| p.created_at)
+            .filter(|(_, p)| p.phase == OpPhase::Abandoned && p.next_retry_at <= now)
+            .min_by_key(|(_, p)| (p.next_retry_at, p.created_at))
             .map(|(k, _)| k.clone())?;
         let p = pending.get_mut(&key)?;
         p.phase = OpPhase::Resolving;
         Some((key, p.clone()))
     }
 
-    fn release_claim(&self, operation_id: &str, back_to: OpPhase) {
+    fn schedule_retry(&self, operation_id: &str, backoff: Duration) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = pending.get_mut(operation_id) {
             if p.phase == OpPhase::Resolving {
-                p.phase = back_to;
+                p.phase = OpPhase::Abandoned;
+                p.attempts = p.attempts.saturating_add(1);
+                let capped = backoff.min(Duration::from_secs(5));
+                p.next_retry_at = Instant::now() + capped;
             }
+        }
+    }
+
+    fn store_terminal_proof(&self, operation_id: &str, outcome: ForkOutcome) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pending.get_mut(operation_id) {
+            p.terminal_proof = Some(outcome);
         }
     }
 
@@ -469,6 +522,37 @@ impl DonorHandle {
             .values()
             .filter(|p| p.phase == OpPhase::Active)
             .count()
+    }
+
+    fn resolving_pending_count(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|p| p.phase == OpPhase::Resolving)
+            .count()
+    }
+
+    /// Live fork_into should stop further RPC and hand off via ForkOpGuard.
+    fn fork_cancel_requested(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
+    async fn wait_owners_quiesced(&self, deadline: Instant) -> bool {
+        loop {
+            if self.active_pending_count() == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(now);
+            tokio::select! {
+                _ = self.owners_idle.notified() => {}
+                _ = tokio::time::sleep(left.min(Duration::from_millis(50))) => {}
+            }
+        }
     }
 
     async fn apply_terminal_to_slots(
@@ -485,70 +569,96 @@ impl DonorHandle {
             .clone();
         if appliers.is_empty() {
             warn!(%op, %slot_key, "reconciler: no slot appliers registered");
-            return ApplyResult::Retry;
+            return ApplyResult::OwnerMissing;
         }
         let mut saw_retry = false;
+        let mut saw_stale = false;
+        let mut saw_missing = false;
+        let mut saw_not_mine = false;
         for apply in appliers {
             match apply(slot_key.to_string(), gen, op.to_string(), outcome).await {
                 ApplyResult::Applied | ApplyResult::AlreadyApplied => {
                     return ApplyResult::Applied;
                 }
                 ApplyResult::Retry => saw_retry = true,
-                ApplyResult::StaleGeneration => {}
+                ApplyResult::StaleGeneration => saw_stale = true,
+                ApplyResult::OwnerMissing => saw_missing = true,
+                ApplyResult::NotMyPool => saw_not_mine = true,
             }
         }
         if saw_retry {
             ApplyResult::Retry
-        } else {
+        } else if saw_stale {
             ApplyResult::StaleGeneration
+        } else if saw_missing {
+            ApplyResult::OwnerMissing
+        } else if saw_not_mine {
+            ApplyResult::NotMyPool
+        } else {
+            ApplyResult::OwnerMissing
         }
     }
 
     async fn reconcile_one(&self, op: &str, snap: &PendingFork) -> bool {
-        let out = if !snap.fork_sent {
+        let mut claim = ResolvingClaimGuard::arm(
+            Arc::clone(&self.pending),
+            Arc::clone(&self.wake),
+            op.to_string(),
+        );
+        let out = if let Some(proof) = snap.terminal_proof.filter(|o| o.allows_cold_fallback()) {
+            proof
+        } else if !snap.fork_sent {
             ForkOutcome::NeverCreated
         } else {
             match self.abort_until_terminal(op).await {
                 Ok(o) => o,
                 Err(err) => {
                     warn!(%op, %err, "reconciler abort failed");
-                    self.release_claim(op, OpPhase::Abandoned);
+                    self.schedule_retry(op, Duration::from_millis(200));
+                    claim.disarm();
                     return false;
                 }
             }
         };
         if !out.allows_cold_fallback() {
             warn!(%op, ?out, "reconciler: abandoned op not terminal");
-            self.release_claim(op, OpPhase::Abandoned);
+            self.schedule_retry(op, Duration::from_millis(500));
+            claim.disarm();
             return false;
         }
+        self.store_terminal_proof(op, out);
         match self
             .apply_terminal_to_slots(&snap.slot_key, snap.slot_generation, op, out)
             .await
         {
-            ApplyResult::Applied | ApplyResult::AlreadyApplied => {
+            r if r.allows_pending_retire() => {
                 let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                 pending.remove(op);
+                claim.disarm();
                 info!(%op, ?out, "reconciler applied terminal proof to slot");
-                let d = self.clone();
-                let op2 = op.to_string();
-                tokio::spawn(async move {
-                    let _ = d.control_op("fork-forget", &op2).await;
-                });
+                if snap.fork_sent {
+                    let d = self.clone();
+                    let op2 = op.to_string();
+                    tokio::spawn(async move {
+                        let _ = d.control_op("fork-forget", &op2).await;
+                    });
+                }
                 true
             }
             ApplyResult::Retry => {
                 warn!(%op, "reconciler: local cleanup retry");
-                self.release_claim(op, OpPhase::Abandoned);
+                self.schedule_retry(op, Duration::from_millis(100));
+                claim.disarm();
                 false
             }
-            ApplyResult::StaleGeneration => {
-                // No live slot accepts — drop pending only when generation moved on.
-                warn!(%op, "reconciler: stale generation; retiring pending");
-                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                pending.remove(op);
-                true
+            ApplyResult::StaleGeneration | ApplyResult::NotMyPool | ApplyResult::OwnerMissing => {
+                // Keep pending + proof; do not retire without local cleanup ledger.
+                warn!(%op, "reconciler: apply not authoritative; keeping pending");
+                self.schedule_retry(op, Duration::from_millis(500));
+                claim.disarm();
+                false
             }
+            ApplyResult::Applied | ApplyResult::AlreadyApplied => unreachable!(),
         }
     }
 
@@ -563,10 +673,9 @@ impl DonorHandle {
                     _ = tick.tick() => {}
                     _ = donor.wake.notified() => {}
                 }
-                // Drain abandoned while shutting down, then exit.
                 let shutting = donor.shutting_down.load(Ordering::Relaxed);
                 let Some((op, snap)) = donor.claim_abandoned() else {
-                    if shutting {
+                    if shutting && donor.resolving_pending_count() == 0 {
                         break;
                     }
                     continue;
@@ -799,6 +908,9 @@ impl DonorHandle {
                     child_pid: None,
                     created_at: Instant::now(),
                     phase: OpPhase::Active,
+                    terminal_proof: None,
+                    next_retry_at: Instant::now(),
+                    attempts: 0,
                 },
             );
         }
@@ -810,6 +922,15 @@ impl DonorHandle {
         );
         // Mark local ownership so cancel/Empty paths see owns_process until resolved.
         target.mark_fork_resolving(&operation_id);
+
+        if self.fork_cancel_requested() {
+            self.mark_abandoned(&operation_id);
+            op_guard.disarm();
+            return Err(ForkError::new(
+                ForkOutcome::Unknown,
+                anyhow!("fork cancelled: donor shutting down before send"),
+            ));
+        }
 
         if let Err(err) = target.cleanup_sock().await {
             // NeverSent: FORK frame was not transmitted — no remote Abort of unknown op.
@@ -850,6 +971,19 @@ impl DonorHandle {
             if let Some(p) = pending.get_mut(&operation_id) {
                 p.fork_sent = true;
             }
+        }
+
+        if self.fork_cancel_requested() {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
+            return Err(ForkError::new(
+                outcome,
+                anyhow!("fork cancelled: donor shutting down after PossiblySent"),
+            ));
         }
 
         let response = {
@@ -1083,6 +1217,19 @@ impl DonorHandle {
                 %operation_id,
                 "donor returned replay for fork operation_id"
             );
+        }
+
+        if self.fork_cancel_requested() {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
+            return Err(ForkError::new(
+                outcome,
+                anyhow!("fork cancelled: donor shutting down before pidfd/PIN"),
+            ));
         }
 
         // REGISTER pidfd while PHP still pins identity, then PIN, then CONNECT, then ACK.
@@ -1533,41 +1680,72 @@ impl DonorHandle {
     }
 
     pub async fn shutdown(&self) -> Result<(), anyhow::Error> {
-        // Idempotent: second call finds reconciler already taken / gate closed.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        // Close warm admission; signal live fork_into to cooperatively stop.
         self.effective.store(false, Ordering::Relaxed);
-        // Force-transfer live fork_into owners; do not Abort Active under their feet.
-        self.abandon_all_active();
         self.shutting_down.store(true, Ordering::Relaxed);
         self.wake.notify_waiters();
+        self.owners_idle.notify_waiters();
 
-        // Await supervisor drain of Abandoned/Resolving.
+        // Quiesce Active owners (RAII Drop / cancel checks) before any Abort.
+        let mut dirty = false;
+        if !self.wait_owners_quiesced(deadline).await {
+            dirty = true;
+            warn!(
+                active = self.active_pending_count(),
+                "donor shutdown: Active owners did not quiesce before deadline"
+            );
+        }
+
+        // Stop supervisor: abort on timeout, always join (no detached task).
         let handle = self
             .reconciler
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(handle) = handle {
-            match timeout(Duration::from_secs(10), handle).await {
+        if let Some(mut handle) = handle {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match timeout(left.max(Duration::from_millis(1)), &mut handle).await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => warn!(%err, "donor reconciler join failed"),
-                Err(_) => warn!("donor reconciler join timed out"),
+                Ok(Err(err)) => {
+                    warn!(%err, "donor reconciler join failed");
+                    dirty = true;
+                }
+                Err(_) => {
+                    warn!("donor reconciler timed out; aborting task");
+                    handle.abort();
+                    match handle.await {
+                        Ok(()) => {}
+                        Err(err) if err.is_cancelled() => {}
+                        Err(err) => {
+                            warn!(%err, "donor reconciler abort join failed");
+                            dirty = true;
+                        }
+                    }
+                }
             }
         }
 
-        // Inline reconcile any leftovers the supervisor did not finish.
-        let mut dirty = false;
-        while let Some((op, snap)) = self.claim_abandoned() {
+        // Inline drain remaining Abandoned only after supervisor is stopped.
+        while Instant::now() < deadline {
+            let Some((op, snap)) = self.claim_abandoned() else {
+                break;
+            };
             if !self.reconcile_one(&op, &snap).await {
                 dirty = true;
-                // Avoid tight spin on permanent Retry.
-                break;
+                // Continue other due ops within deadline (no HOL block on one Retry).
+                continue;
             }
         }
-        if self.active_pending_count() > 0 || self.pending_ops() > 0 {
+        if self.active_pending_count() > 0
+            || self.resolving_pending_count() > 0
+            || self.pending_ops() > 0
+        {
             dirty = true;
             warn!(
                 pending = self.pending_ops(),
                 active = self.active_pending_count(),
+                resolving = self.resolving_pending_count(),
                 "donor shutdown: unresolved fork ownership remains"
             );
         }
@@ -1673,6 +1851,9 @@ mod tests {
                 child_pid: Some(42),
                 created_at: Instant::now(),
                 phase: OpPhase::Active,
+                terminal_proof: None,
+                next_retry_at: Instant::now(),
+                attempts: 0,
             },
         );
         {
@@ -1699,6 +1880,9 @@ mod tests {
                 child_pid: None,
                 created_at: Instant::now(),
                 phase: OpPhase::Active,
+                terminal_proof: None,
+                next_retry_at: Instant::now(),
+                attempts: 0,
             },
         );
         {
