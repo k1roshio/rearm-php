@@ -140,12 +140,18 @@ impl Worker {
     }
 
     /// Clear resolving flag after successful commit (process still owned via registration).
-    pub fn clear_fork_resolving_only(&mut self, expected_op: &str) {
+    /// Returns false when the op token does not match (StaleCompletion).
+    pub fn clear_fork_resolving_only(&mut self, expected_op: &str) -> bool {
         if self.fork_op.as_deref() != Some(expected_op) {
-            return;
+            return false;
         }
         self.fork_resolving = false;
         self.fork_op = None;
+        true
+    }
+
+    pub fn fork_op(&self) -> Option<&str> {
+        self.fork_op.as_deref()
     }
 
     /// Spawn the PHP process and wait until the socket accepts connections.
