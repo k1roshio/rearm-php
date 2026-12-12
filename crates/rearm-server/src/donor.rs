@@ -161,6 +161,122 @@ impl Drop for ResolvingClaimGuard {
     }
 }
 
+/// RAII: FORGET in-flight claim — cancel/abort requeues; complete retires.
+struct ForgetClaimGuard {
+    forget_q: Arc<StdMutex<VecDeque<ForgetEntry>>>,
+    forget_inflight: Arc<StdMutex<HashMap<String, ForgetEntry>>>,
+    entry: Option<ForgetEntry>,
+    /// When true, Drop only clears inflight (no requeue).
+    completed: bool,
+}
+
+impl ForgetClaimGuard {
+    fn take(
+        forget_q: Arc<StdMutex<VecDeque<ForgetEntry>>>,
+        forget_inflight: Arc<StdMutex<HashMap<String, ForgetEntry>>>,
+        entry: ForgetEntry,
+    ) -> Self {
+        Self {
+            forget_q,
+            forget_inflight,
+            entry: Some(entry),
+            completed: false,
+        }
+    }
+
+    fn operation_id(&self) -> &str {
+        self.entry
+            .as_ref()
+            .map(|e| e.operation_id.as_str())
+            .unwrap_or("")
+    }
+
+    fn next_attempts(&self) -> u32 {
+        self.entry
+            .as_ref()
+            .map(|e| e.attempts.saturating_add(1))
+            .unwrap_or(1)
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+        if let Some(e) = self.entry.take() {
+            self.forget_inflight
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&e.operation_id);
+        }
+    }
+
+    fn defer_retry(mut self, attempts: u32, next_at: Instant) {
+        if let Some(mut e) = self.entry.take() {
+            e.attempts = attempts;
+            e.next_at = next_at;
+            self.forget_inflight
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&e.operation_id);
+            let mut q = self.forget_q.lock().unwrap_or_else(|err| err.into_inner());
+            let inflight = self
+                .forget_inflight
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if q.iter().any(|x| x.operation_id == e.operation_id)
+                || inflight.contains_key(&e.operation_id)
+            {
+                self.completed = true;
+                return;
+            }
+            if q.len() + inflight.len() >= 256 {
+                warn!(
+                    op = %e.operation_id,
+                    "forget retry dropped: capacity (circuit pressure)"
+                );
+                self.completed = true;
+                return;
+            }
+            drop(inflight);
+            q.push_back(e);
+        }
+        self.completed = true;
+    }
+}
+
+impl Drop for ForgetClaimGuard {
+    fn drop(&mut self) {
+        let Some(e) = self.entry.take() else {
+            return;
+        };
+        self.forget_inflight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&e.operation_id);
+        if self.completed {
+            return;
+        }
+        // Cancelled mid-RPC: restore to queue (cancellation-safe).
+        let mut q = self.forget_q.lock().unwrap_or_else(|err| err.into_inner());
+        let inflight = self
+            .forget_inflight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if q.iter().any(|x| x.operation_id == e.operation_id)
+            || inflight.contains_key(&e.operation_id)
+        {
+            return;
+        }
+        if q.len() + inflight.len() >= 256 {
+            warn!(
+                op = %e.operation_id,
+                "forget cancel-restore dropped: capacity"
+            );
+            return;
+        }
+        drop(inflight);
+        q.push_back(e);
+    }
+}
+
 /// Terminal / intermediate outcomes for one fork operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForkOutcome {
@@ -277,6 +393,8 @@ pub struct DonorHandle {
     recover_not_before: Arc<StdMutex<Option<Instant>>>,
     /// Single-flight Healthy/Degraded/Recovering/Stopping/Stopped.
     lifecycle: Arc<Mutex<Lifecycle>>,
+    /// FORGET entries dropped after exhaustion / capacity (metrics).
+    forget_dropped: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -463,6 +581,7 @@ impl DonorHandle {
                 generation: 1,
                 shutdown_done: None,
             })),
+            forget_dropped: Arc::new(AtomicU64::new(0)),
         };
         if let Err(err) = handle.negotiate_hello().await {
             // Startup transaction: HELLO failure must not leave an orphan donor.
@@ -580,6 +699,15 @@ impl DonorHandle {
             .count()
     }
 
+    fn abandoned_count(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|p| p.phase == OpPhase::Abandoned)
+            .count()
+    }
+
     /// Live fork_into should stop further RPC and hand off via ForkOpGuard.
     fn fork_cancel_requested(&self) -> bool {
         self.shutting_down.load(Ordering::Relaxed)
@@ -652,10 +780,19 @@ impl DonorHandle {
             Arc::clone(&self.wake),
             op.to_string(),
         );
+        let donor_alive = {
+            let mut donor = self.inner.lock().await;
+            donor.is_alive()
+        };
         let out = if let Some(proof) = snap.terminal_proof.filter(|o| o.allows_cold_fallback()) {
             proof
         } else if !snap.fork_sent {
             ForkOutcome::NeverCreated
+        } else if !donor_alive {
+            // Dead epoch: Abort RPC cannot provide proof. Local Worker pidfd/Child
+            // is the independent reaper — AbortedReaped authorizes force_kill path.
+            warn!(%op, "reconciler: donor dead; local supervisor reaps fork child");
+            ForkOutcome::AbortedReaped
         } else {
             match self.abort_until_terminal(op).await {
                 Ok(o) => o,
@@ -722,6 +859,7 @@ impl DonorHandle {
         let cap_used = q.len() + inflight.len();
         drop(inflight);
         if cap_used >= 256 {
+            self.forget_dropped.fetch_add(1, Ordering::Relaxed);
             warn!(
                 %operation_id,
                 cap_used,
@@ -774,7 +912,7 @@ impl DonorHandle {
             .retain(|_, e| e.epoch != retired);
     }
 
-    async fn drain_forget_queue(&self) {
+    async fn drain_forget_queue(&self, budget: usize) {
         let session = self.session_epoch();
         let now = Instant::now();
         let due: Vec<ForgetEntry> = {
@@ -790,7 +928,8 @@ impl DonorHandle {
                     // Stale epoch — retire without RPC into a new donor.
                     continue;
                 }
-                if e.next_at <= now && due.len() < 4 && !inflight.contains_key(&e.operation_id) {
+                if e.next_at <= now && due.len() < budget && !inflight.contains_key(&e.operation_id)
+                {
                     inflight.insert(e.operation_id.clone(), e.clone());
                     due.push(e);
                 } else {
@@ -800,90 +939,71 @@ impl DonorHandle {
             *q = rest;
             due
         };
-        for mut e in due {
-            if self.shutting_down.load(Ordering::Relaxed) && self.session_epoch() != Some(e.epoch)
-            {
+        for e in due {
+            if self.shutting_down.load(Ordering::Relaxed) && self.session_epoch() != Some(e.epoch) {
+                // Drop inflight for retired epoch; do not requeue into new donor.
                 self.forget_inflight
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .remove(&e.operation_id);
                 continue;
             }
-            let result = self.control_op("fork-forget", &e.operation_id).await;
-            self.forget_inflight
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&e.operation_id);
+            let op = e.operation_id.clone();
+            let guard = ForgetClaimGuard::take(
+                Arc::clone(&self.forget_q),
+                Arc::clone(&self.forget_inflight),
+                e,
+            );
+            let result = self.control_op("fork-forget", &op).await;
             match result {
                 Ok(body) if body.ok || body.tombstone => {
-                    info!(op = %e.operation_id, "supervised fork-forget ok");
+                    info!(op = %guard.operation_id(), "supervised fork-forget ok");
+                    guard.complete();
                 }
                 Ok(body) => {
-                    e.attempts = e.attempts.saturating_add(1);
-                    if e.attempts >= 8 {
-                        warn!(
-                            op = %e.operation_id,
-                            attempts = e.attempts,
-                            ok = body.ok,
-                            "fork-forget semantic NACK exhausted"
-                        );
-                        continue;
-                    }
-                    let backoff_ms = 100u64
-                        .saturating_mul(1u64 << e.attempts.min(4))
-                        .min(5_000);
-                    let jitter = (Uuid::new_v4().as_u128() % 50) as u64;
-                    e.next_at = Instant::now() + Duration::from_millis(backoff_ms + jitter);
-                    warn!(
-                        op = %e.operation_id,
-                        attempt = e.attempts,
-                        "fork-forget semantic retry"
-                    );
-                    self.requeue_forget(e);
+                    self.forget_retry_or_drop(guard, Some(body.ok), None);
                 }
                 Err(err) => {
-                    e.attempts = e.attempts.saturating_add(1);
-                    if e.attempts >= 8 {
-                        warn!(
-                            op = %e.operation_id,
-                            %err,
-                            attempts = e.attempts,
-                            "fork-forget exhausted; keeping metric pressure"
-                        );
-                        continue;
-                    }
-                    let backoff_ms = 100u64
-                        .saturating_mul(1u64 << e.attempts.min(4))
-                        .min(5_000);
-                    let jitter = (Uuid::new_v4().as_u128() % 50) as u64;
-                    e.next_at = Instant::now() + Duration::from_millis(backoff_ms + jitter);
-                    warn!(op = %e.operation_id, %err, attempt = e.attempts, "fork-forget retry");
-                    self.requeue_forget(e);
+                    self.forget_retry_or_drop(guard, None, Some(err));
                 }
             }
         }
     }
 
-    fn requeue_forget(&self, e: ForgetEntry) {
-        let mut q = self.forget_q.lock().unwrap_or_else(|err| err.into_inner());
-        let inflight = self
-            .forget_inflight
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if q.iter().any(|x| x.operation_id == e.operation_id)
-            || inflight.contains_key(&e.operation_id)
-        {
+    fn forget_retry_or_drop(
+        &self,
+        guard: ForgetClaimGuard,
+        semantic_ok: Option<bool>,
+        transport_err: Option<anyhow::Error>,
+    ) {
+        let attempts = guard.next_attempts();
+        let op = guard.operation_id().to_string();
+        if attempts >= 8 {
+            self.forget_dropped.fetch_add(1, Ordering::Relaxed);
+            if let Some(err) = transport_err {
+                warn!(%op, %err, attempts, "fork-forget exhausted");
+            } else {
+                warn!(
+                    %op,
+                    attempts,
+                    ok = ?semantic_ok,
+                    "fork-forget semantic NACK exhausted"
+                );
+            }
+            guard.complete();
             return;
         }
-        if q.len() + inflight.len() >= 256 {
-            warn!(
-                op = %e.operation_id,
-                "forget requeue dropped: capacity (circuit pressure)"
-            );
-            return;
+        let backoff_ms = 100u64
+            .saturating_mul(1u64 << attempts.min(4))
+            .min(5_000);
+        let jitter = (Uuid::new_v4().as_u128() % 50) as u64;
+        let next_at = Instant::now() + Duration::from_millis(backoff_ms + jitter);
+        if let Some(err) = transport_err {
+            warn!(%op, %err, attempt = attempts, "fork-forget retry");
+        } else {
+            warn!(%op, attempt = attempts, "fork-forget semantic retry");
         }
-        drop(inflight);
-        q.push_back(e);
+        guard.defer_retry(attempts, next_at);
     }
 
     /// Background owner for abandoned ops + supervised forget — never age-Abort of live forks.
@@ -892,23 +1012,30 @@ impl DonorHandle {
         let handle = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Fairness: terminal Abort/apply before FORGET; bounded budgets per tick.
+            const ABORT_BUDGET: usize = 2;
+            const FORGET_BUDGET: usize = 4;
             loop {
                 tokio::select! {
                     _ = tick.tick() => {}
                     _ = donor.wake.notified() => {}
                 }
                 let shutting = donor.shutting_down.load(Ordering::Relaxed);
-                donor.drain_forget_queue().await;
-                let Some((op, snap)) = donor.claim_abandoned() else {
-                    if shutting
-                        && donor.resolving_pending_count() == 0
-                        && donor.forget_pending_count() == 0
-                    {
+                for _ in 0..ABORT_BUDGET {
+                    let Some((op, snap)) = donor.claim_abandoned() else {
                         break;
-                    }
-                    continue;
-                };
-                let _ = donor.reconcile_one(&op, &snap).await;
+                    };
+                    let _ = donor.reconcile_one(&op, &snap).await;
+                }
+                donor.drain_forget_queue(FORGET_BUDGET).await;
+                if shutting
+                    && donor.active_pending_count() == 0
+                    && donor.resolving_pending_count() == 0
+                    && donor.abandoned_count() == 0
+                    && donor.forget_pending_count() == 0
+                {
+                    break;
+                }
             }
         });
         *self.reconciler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -1068,6 +1195,24 @@ impl DonorHandle {
         }
     }
 
+    /// After old donor process is proven dead: apply local terminal proofs (no Abort RPC).
+    async fn finalize_dead_epoch_pending(&self) {
+        self.abandon_active_for_dead_epoch();
+        // Bounded drain — each reconcile uses local kill when donor is dead.
+        for _ in 0..64 {
+            let Some((op, snap)) = self.claim_abandoned() else {
+                break;
+            };
+            let _ = self.reconcile_one(&op, &snap).await;
+        }
+        if self.pending_ops() > 0 {
+            warn!(
+                pending = self.pending_ops(),
+                "dead-epoch pending remain after local finalize (slots may be quarantined)"
+            );
+        }
+    }
+
     async fn restart_donor_process(&self, recover_gen: u64) -> Result<()> {
         if self.shutting_down.load(Ordering::Relaxed) || !self.still_recovering(recover_gen).await {
             return Err(anyhow!("donor shutting down"));
@@ -1097,6 +1242,9 @@ impl DonorHandle {
         if retired_epoch != 0 {
             self.retire_forget_epoch(retired_epoch);
         }
+        // pending==0 is not process-tree clean; after proven donor death, drive
+        // local pidfd reap for leftover fork ops before installing a new epoch.
+        self.finalize_dead_epoch_pending().await;
         self.donor_epoch.store(0, Ordering::SeqCst);
         self.effective.store(false, Ordering::Relaxed);
 
@@ -1319,6 +1467,18 @@ impl DonorHandle {
 
     pub fn fork_fallbacks(&self) -> u64 {
         self.fork_fallbacks.load(Ordering::Relaxed)
+    }
+
+    pub fn forget_dropped(&self) -> u64 {
+        self.forget_dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn recover_failures(&self) -> u32 {
+        self.recover_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn forget_queue_depth(&self) -> usize {
+        self.forget_pending_count()
     }
 
     pub fn pending_ops(&self) -> usize {
@@ -2235,10 +2395,11 @@ impl DonorHandle {
         }
 
         // Only run Abort/FORGET drain if owners quiesced — otherwise dirty force-kill.
+        // Terminal Abort/apply before FORGET (same fairness as reconciler).
         if !dirty {
             while Instant::now() < deadline {
-                self.drain_forget_queue().await;
                 let Some((op, snap)) = self.claim_abandoned() else {
+                    self.drain_forget_queue(4).await;
                     if self.forget_pending_count() == 0 {
                         break;
                     }
@@ -2263,6 +2424,7 @@ impl DonorHandle {
                         break;
                     }
                 }
+                self.drain_forget_queue(2).await;
             }
         }
         if self.active_pending_count() > 0
@@ -2697,4 +2859,52 @@ mod tests {
             ForkOutcome::Pending
         );
     }
+
+    #[test]
+    fn forget_claim_guard_cancel_restores_queue() {
+        let q = Arc::new(StdMutex::new(VecDeque::new()));
+        let inflight = Arc::new(StdMutex::new(HashMap::new()));
+        let entry = ForgetEntry {
+            operation_id: "op-cancel".into(),
+            epoch: 7,
+            attempts: 2,
+            next_at: Instant::now(),
+        };
+        {
+            let mut g = inflight.lock().unwrap();
+            g.insert(entry.operation_id.clone(), entry.clone());
+        }
+        {
+            let guard = ForgetClaimGuard::take(Arc::clone(&q), Arc::clone(&inflight), entry);
+            assert_eq!(guard.operation_id(), "op-cancel");
+            // Drop without complete → requeue.
+        }
+        assert!(inflight.lock().unwrap().is_empty());
+        let q = q.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].operation_id, "op-cancel");
+        assert_eq!(q[0].attempts, 2);
+        assert_eq!(q[0].epoch, 7);
+    }
+
+    #[test]
+    fn forget_claim_guard_complete_does_not_requeue() {
+        let q = Arc::new(StdMutex::new(VecDeque::new()));
+        let inflight = Arc::new(StdMutex::new(HashMap::new()));
+        let entry = ForgetEntry {
+            operation_id: "op-ok".into(),
+            epoch: 3,
+            attempts: 0,
+            next_at: Instant::now(),
+        };
+        inflight
+            .lock()
+            .unwrap()
+            .insert(entry.operation_id.clone(), entry.clone());
+        let guard = ForgetClaimGuard::take(Arc::clone(&q), Arc::clone(&inflight), entry);
+        guard.complete();
+        assert!(q.lock().unwrap().is_empty());
+        assert!(inflight.lock().unwrap().is_empty());
+    }
+
 }

@@ -1862,11 +1862,17 @@ impl PoolSet {
         let cpu_pct = (cpu_pct * 10.0).round() / 10.0;
 
         let effective_fork = self.donor.as_ref().is_some_and(|d| d.is_effective());
-        let (fork_ops, fork_fallbacks) = self
-            .donor
-            .as_ref()
-            .map(|d| (d.fork_ops(), d.fork_fallbacks()))
-            .unwrap_or((0, 0));
+        let (fork_ops, fork_fallbacks, forget_dropped, recover_failures, forget_pending, pending_ops) =
+            self.donor.as_ref().map(|d| {
+                (
+                    d.fork_ops(),
+                    d.fork_fallbacks(),
+                    d.forget_dropped(),
+                    d.recover_failures(),
+                    d.forget_queue_depth(),
+                    d.pending_ops(),
+                )
+            }).unwrap_or((0, 0, 0, 0, 0, 0));
         let startup_mode = if effective_fork {
             "warm_fork"
         } else {
@@ -1882,6 +1888,10 @@ impl PoolSet {
             "startup_mode": startup_mode,
             "fork_ops": fork_ops,
             "fork_fallbacks": fork_fallbacks,
+            "forget_dropped": forget_dropped,
+            "recover_failures": recover_failures,
+            "forget_pending": forget_pending,
+            "fork_pending_ops": pending_ops,
             "totals": {
                 "started": started,
                 "busy": busy,
