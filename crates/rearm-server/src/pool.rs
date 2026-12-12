@@ -1371,6 +1371,20 @@ impl WorkerPool {
                     return;
                 }
 
+                if let Some(donor) = &inner.donor {
+                    if !donor.is_effective() {
+                        match donor.try_recover().await {
+                            Ok(true) => {
+                                info!(pool = %inner.name, "donor warm capacity recovered");
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                warn!(pool = %inner.name, %err, "donor recover attempt failed");
+                            }
+                        }
+                    }
+                }
+
                 inner.scale_down_idle_workers().await;
 
                 // Recover warm capacity after failed initial boots.

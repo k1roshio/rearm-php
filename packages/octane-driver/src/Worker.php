@@ -779,28 +779,23 @@ final class Worker
             ];
         }
 
-        return match ($control) {
-            'shutdown' => $this->dispatchRequest($payload, $server, $connection, static fn () => [
-                'status' => 404,
-                'headers' => ['content-type' => 'text/plain'],
-                'body' => 'no handler',
-            ]),
-            'hello', 'fork', 'fork-pin', 'fork-abort', 'fork-ack', 'fork-status', 'fork-forget' => $this->dispatchRequest(
-                $payload,
-                $server,
-                $connection,
-                static fn () => [
-                    'status' => 404,
-                    'headers' => ['content-type' => 'text/plain'],
-                    'body' => 'no handler',
-                ],
-            ),
-            default => [
+        $allowed = [
+            'shutdown', 'hello', 'fork', 'fork-pin', 'fork-abort',
+            'fork-ack', 'fork-status', 'fork-forget',
+        ];
+        if (! in_array($control, $allowed, true)) {
+            return [
                 'status' => 400,
                 'headers' => ['content-type' => 'application/json'],
                 'body' => json_encode(['ok' => false, 'error' => "unknown donor control: {$control}"], JSON_THROW_ON_ERROR),
-            ],
-        };
+            ];
+        }
+
+        return $this->dispatchDecodedRequest($request, $server, $connection, static fn () => [
+            'status' => 404,
+            'headers' => ['content-type' => 'text/plain'],
+            'body' => 'no handler',
+        ]);
     }
 
     /**
@@ -812,10 +807,23 @@ final class Worker
     private function dispatchRequest(string $payload, $server, $connection, callable $handler): ?array
     {
         $request = $this->protocol->decodeRequest($payload);
+
+        return $this->dispatchDecodedRequest($request, $server, $connection, $handler);
+    }
+
+    /**
+     * @param  array<string, mixed>  $request
+     * @param  resource  $server
+     * @param  resource  $connection
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     * @return array{status: int, headers: array<string, string>, body: string}|null
+     */
+    private function dispatchDecodedRequest(array $request, $server, $connection, callable $handler): ?array
+    {
         $control = $request['control'] ?? null;
         $shutdown = $control === 'shutdown';
 
-        if ($shutdown && $request['method'] === '' && $request['uri'] === '') {
+        if ($shutdown && ($request['method'] ?? '') === '' && ($request['uri'] ?? '') === '') {
             $this->shouldStop = true;
 
             return [
@@ -1084,37 +1092,59 @@ final class Worker
             return null;
         }
 
-        // Parent: PID collision with existing ledger — child exists; never fake NeverCreated.
-        if (isset($this->pendingPidIndex[$pid])
-            || isset($this->committedChildPids[$pid])
-            || ! empty($this->identityLostPids[$pid])
-        ) {
-            $this->markDonorDegraded('fork pid collided with donor child ledger');
-            // Own the new child under this op so Abort/recovery can finish it; do not
-            // overwrite the colliding index entry belonging to another op.
-            $this->pendingForks[$opId] = $pid;
-            $this->pendingIdentityPinned[$opId] = true;
-            $this->markIdentityLost($opId, $pid);
-            if (! $this->restoreSigmask($oldMask)) {
-                $this->markDonorDegraded('mask restore failed after collision fork');
-            }
-            fwrite(STDERR, "[rearm-worker] donor fork collision op={$opId} pid={$pid}; unknown\n");
+        // Resolve stale ledger before treating as hard collision (PID reuse after unreaped bookkeeping).
+        if (isset($this->pendingPidIndex[$pid]) || isset($this->committedChildPids[$pid])) {
+            $wait = $this->tryWaitPid($pid);
+            if ($wait === 'alive') {
+                // True ambiguity — never signal; degrade and keep new child as identity-lost.
+                $this->markDonorDegraded('fork pid collided with live ledger entry');
+                $this->pendingForks[$opId] = $pid;
+                $this->pendingIdentityPinned[$opId] = true;
+                $this->markIdentityLost($opId, $pid);
+                if (! $this->restoreSigmask($oldMask)) {
+                    $this->markDonorDegraded('mask restore failed after collision fork');
+                }
+                fwrite(STDERR, "[rearm-worker] donor fork live-collision op={$opId} pid={$pid}\n");
 
-            return [
-                'status' => 200,
-                'headers' => ['content-type' => 'application/json'],
-                'body' => json_encode([
-                    'ok' => false,
-                    'error' => 'fork pid collided with donor child ledger',
-                    'operation_id' => $opId,
-                    'outcome' => 'unknown',
-                    'epoch' => $this->donorEpoch,
-                    'pid' => $pid,
-                    'reaped' => false,
-                    'degraded' => true,
-                    'admit_forks' => false,
-                ], JSON_THROW_ON_ERROR),
-            ];
+                return [
+                    'status' => 200,
+                    'headers' => ['content-type' => 'application/json'],
+                    'body' => json_encode([
+                        'ok' => false,
+                        'error' => 'fork pid collided with live donor child ledger',
+                        'operation_id' => $opId,
+                        'outcome' => 'unknown',
+                        'epoch' => $this->donorEpoch,
+                        'pid' => $pid,
+                        'reaped' => false,
+                        'degraded' => true,
+                        'admit_forks' => false,
+                    ], JSON_THROW_ON_ERROR),
+                ];
+            }
+            if ($wait === 'reaped') {
+                $otherOp = $this->pendingPidIndex[$pid] ?? null;
+                if (is_string($otherOp)) {
+                    $this->markPendingReaped($otherOp, $pid);
+                }
+                unset($this->committedChildPids[$pid]);
+            } elseif ($wait === 'no_child' || $wait === 'error' || $wait === 'interrupted') {
+                $otherOp = $this->pendingPidIndex[$pid] ?? null;
+                if (is_string($otherOp)) {
+                    $this->markIdentityLost($otherOp, $pid);
+                }
+                unset($this->committedChildPids[$pid], $this->identityLostPids[$pid]);
+                if (($this->pendingPidIndex[$pid] ?? null) === $otherOp) {
+                    unset($this->pendingPidIndex[$pid]);
+                }
+            }
+        }
+        // Recycled PID after prior identity-lost: clear lost mark and adopt as new child.
+        if (! empty($this->identityLostPids[$pid])
+            && ! isset($this->pendingPidIndex[$pid])
+            && ! isset($this->committedChildPids[$pid])
+        ) {
+            unset($this->identityLostPids[$pid]);
         }
 
         // Parent: register pending + identity pin BEFORE restoring SIGCHLD.

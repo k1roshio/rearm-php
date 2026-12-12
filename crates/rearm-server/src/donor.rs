@@ -16,8 +16,8 @@ use anyhow::{anyhow, Context, Result};
 use futures::future::BoxFuture;
 use rearm_protocol::RequestFrame;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
@@ -218,6 +218,13 @@ struct PendingFork {
     attempts: u32,
 }
 
+#[derive(Debug, Clone)]
+struct ForgetEntry {
+    operation_id: String,
+    attempts: u32,
+    next_at: Instant,
+}
+
 /// Process-wide donor used by every WorkerPool (short and long).
 #[derive(Clone)]
 pub struct DonorHandle {
@@ -232,6 +239,8 @@ pub struct DonorHandle {
     donor_epoch: Arc<AtomicU64>,
     /// Ops that must be aborted/reconciled before cold spawn or Empty.
     pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
+    /// Bounded supervised FORGET queue (idempotent retries).
+    forget_q: Arc<StdMutex<VecDeque<ForgetEntry>>>,
     /// Pool/slot appliers registered after pools boot (short + long).
     appliers: Arc<StdMutex<Vec<ForkOutcomeApplier>>>,
     /// Wakes supervisor on abandon / shutdown / owner quiesce.
@@ -240,6 +249,11 @@ pub struct DonorHandle {
     owners_idle: Arc<Notify>,
     /// Supervisor JoinHandle — only taken/aborted on shutdown (not held by task clone).
     reconciler: Arc<StdMutex<Option<JoinHandle<()>>>>,
+    /// Config for degraded → new-epoch donor restart.
+    restart_config: Arc<Config>,
+    /// Circuit breaker for recover attempts.
+    recover_failures: Arc<AtomicU32>,
+    recover_not_before: Arc<StdMutex<Option<Instant>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,10 +426,14 @@ impl DonorHandle {
             fork_fallbacks: Arc::new(AtomicU64::new(0)),
             donor_epoch: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(StdMutex::new(HashMap::new())),
+            forget_q: Arc::new(StdMutex::new(VecDeque::new())),
             appliers: Arc::new(StdMutex::new(Vec::new())),
             wake: Arc::new(Notify::new()),
             owners_idle: Arc::new(Notify::new()),
             reconciler: Arc::new(StdMutex::new(None)),
+            restart_config: Arc::new(config.clone()),
+            recover_failures: Arc::new(AtomicU32::new(0)),
+            recover_not_before: Arc::new(StdMutex::new(None)),
         };
         if let Err(err) = handle.negotiate_hello().await {
             // Startup transaction: HELLO failure must not leave an orphan donor.
@@ -637,11 +655,7 @@ impl DonorHandle {
                 claim.disarm();
                 info!(%op, ?out, "reconciler applied terminal proof to slot");
                 if snap.fork_sent {
-                    let d = self.clone();
-                    let op2 = op.to_string();
-                    tokio::spawn(async move {
-                        let _ = d.control_op("fork-forget", &op2).await;
-                    });
+                    self.enqueue_forget(op.to_string());
                 }
                 true
             }
@@ -662,7 +676,76 @@ impl DonorHandle {
         }
     }
 
-    /// Background owner for **abandoned** ops only — never age-Abort of live forks.
+    fn enqueue_forget(&self, operation_id: String) {
+        let mut q = self.forget_q.lock().unwrap_or_else(|e| e.into_inner());
+        if q.iter().any(|e| e.operation_id == operation_id) {
+            return;
+        }
+        if q.len() >= 256 {
+            warn!(%operation_id, "forget queue full; dropping oldest");
+            let _ = q.pop_front();
+        }
+        q.push_back(ForgetEntry {
+            operation_id,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        drop(q);
+        self.wake.notify_one();
+    }
+
+    fn forget_pending_count(&self) -> usize {
+        self.forget_q
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    async fn drain_forget_queue(&self) {
+        let now = Instant::now();
+        let due: Vec<ForgetEntry> = {
+            let mut q = self.forget_q.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            let mut rest = VecDeque::new();
+            while let Some(e) = q.pop_front() {
+                if e.next_at <= now && due.len() < 4 {
+                    due.push(e);
+                } else {
+                    rest.push_back(e);
+                }
+            }
+            *q = rest;
+            due
+        };
+        for mut e in due {
+            match self.control_op("fork-forget", &e.operation_id).await {
+                Ok(_) => {
+                    info!(op = %e.operation_id, "supervised fork-forget ok");
+                }
+                Err(err) => {
+                    e.attempts = e.attempts.saturating_add(1);
+                    if e.attempts >= 8 {
+                        warn!(
+                            op = %e.operation_id,
+                            %err,
+                            attempts = e.attempts,
+                            "fork-forget exhausted; dropping"
+                        );
+                        continue;
+                    }
+                    e.next_at = Instant::now()
+                        + Duration::from_millis(50u64.saturating_mul(1u64 << e.attempts.min(5)));
+                    warn!(op = %e.operation_id, %err, attempt = e.attempts, "fork-forget retry");
+                    self.forget_q
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push_back(e);
+                }
+            }
+        }
+    }
+
+    /// Background owner for abandoned ops + supervised forget — never age-Abort of live forks.
     fn spawn_reconciler(&self) {
         let donor = self.clone();
         let handle = tokio::spawn(async move {
@@ -674,8 +757,12 @@ impl DonorHandle {
                     _ = donor.wake.notified() => {}
                 }
                 let shutting = donor.shutting_down.load(Ordering::Relaxed);
+                donor.drain_forget_queue().await;
                 let Some((op, snap)) = donor.claim_abandoned() else {
-                    if shutting && donor.resolving_pending_count() == 0 {
+                    if shutting
+                        && donor.resolving_pending_count() == 0
+                        && donor.forget_pending_count() == 0
+                    {
                         break;
                     }
                     continue;
@@ -684,6 +771,119 @@ impl DonorHandle {
             }
         });
         *self.reconciler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    /// Monitor path: restore warm admission after degraded, via re-HELLO or new donor epoch.
+    pub async fn try_recover(&self) -> Result<bool> {
+        if self.shutting_down.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if self.is_effective() {
+            return Ok(true);
+        }
+        if self.pending_ops() > 0 || self.active_pending_count() > 0 {
+            return Ok(false);
+        }
+        {
+            let gate = self
+                .recover_not_before
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = *gate {
+                if Instant::now() < t {
+                    return Ok(false);
+                }
+            }
+        }
+        let failures = self.recover_failures.load(Ordering::Relaxed);
+        if failures >= 5 {
+            return Ok(false);
+        }
+
+        // First: cheap re-HELLO against the existing donor process.
+        match self.negotiate_hello().await {
+            Ok(()) => {
+                self.effective.store(true, Ordering::Relaxed);
+                self.recover_failures.store(0, Ordering::Relaxed);
+                info!(epoch = ?self.session_epoch(), "donor warm admission restored via HELLO");
+                return Ok(true);
+            }
+            Err(err) => {
+                warn!(%err, "donor re-HELLO failed; attempting new-epoch restart");
+            }
+        }
+
+        match self.restart_donor_process().await {
+            Ok(()) => {
+                self.recover_failures.store(0, Ordering::Relaxed);
+                *self
+                    .recover_not_before
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(true)
+            }
+            Err(err) => {
+                let n = self.recover_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                let backoff = Duration::from_secs(2u64.saturating_mul(1u64 << n.min(4)));
+                *self
+                    .recover_not_before
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + backoff);
+                Err(err).context("donor new-epoch restart failed")
+            }
+        }
+    }
+
+    async fn restart_donor_process(&self) -> Result<()> {
+        if self.shutting_down.load(Ordering::Relaxed) {
+            return Err(anyhow!("donor shutting down"));
+        }
+        {
+            let mut donor = self.inner.lock().await;
+            let _ = donor.shutdown().await;
+            if let Err(err) = donor.force_kill_and_reap().await {
+                warn!(%err, "donor restart: force kill incomplete");
+            }
+        }
+        self.donor_epoch.store(0, Ordering::SeqCst);
+        self.effective.store(false, Ordering::Relaxed);
+
+        let config = &*self.restart_config;
+        let processes = Arc::new(ProcessRegistry::new(1));
+        let spawn_gate = SpawnGate::new();
+        let mut worker = Worker::new(
+            0,
+            &config.sock_dir,
+            config.php_bin.clone(),
+            config.worker_script.clone(),
+            config.app_root.clone(),
+            "donor",
+            processes,
+            spawn_gate,
+        );
+        // Unique sock path so the replacement does not clash with a lingering UDS.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        worker.sock_path = config.sock_dir.join(format!("donor-r{stamp}.sock"));
+        worker
+            .start()
+            .await
+            .context("start replacement PHP donor")?;
+        {
+            let mut slot = self.inner.lock().await;
+            *slot = worker;
+        }
+        self.negotiate_hello()
+            .await
+            .context("HELLO after donor restart")?;
+        self.effective.store(true, Ordering::Relaxed);
+        info!(
+            epoch = ?self.session_epoch(),
+            "donor restarted with new epoch; warm forks re-enabled"
+        );
+        Ok(())
     }
 
     async fn negotiate_hello(&self) -> Result<()> {
@@ -1534,11 +1734,7 @@ impl DonorHandle {
             let _ = target.clear_fork_resolving_only(operation_id);
             pending.remove(operation_id);
         }
-        let donor = self.clone();
-        let op = operation_id.to_string();
-        tokio::spawn(async move {
-            let _ = donor.control_op("fork-forget", &op).await;
-        });
+        self.enqueue_forget(operation_id.to_string());
         Ok(())
     }
 
@@ -1633,11 +1829,7 @@ impl DonorHandle {
             target.quarantine_failed_attach(Some(operation_id));
         }
         if terminal {
-            let donor = self.clone();
-            let op = operation_id.to_string();
-            tokio::spawn(async move {
-                let _ = donor.control_op("fork-forget", &op).await;
-            });
+            self.enqueue_forget(operation_id.to_string());
         }
         Ok(())
     }
@@ -1726,10 +1918,14 @@ impl DonorHandle {
             }
         }
 
-        // Inline drain remaining Abandoned only after supervisor is stopped.
+        // Inline drain remaining Abandoned + forget only after supervisor is stopped.
         while Instant::now() < deadline {
+            self.drain_forget_queue().await;
             let Some((op, snap)) = self.claim_abandoned() else {
-                break;
+                if self.forget_pending_count() == 0 {
+                    break;
+                }
+                continue;
             };
             if !self.reconcile_one(&op, &snap).await {
                 dirty = true;
@@ -1740,12 +1936,14 @@ impl DonorHandle {
         if self.active_pending_count() > 0
             || self.resolving_pending_count() > 0
             || self.pending_ops() > 0
+            || self.forget_pending_count() > 0
         {
             dirty = true;
             warn!(
                 pending = self.pending_ops(),
                 active = self.active_pending_count(),
                 resolving = self.resolving_pending_count(),
+                forget = self.forget_pending_count(),
                 "donor shutdown: unresolved fork ownership remains"
             );
         }
