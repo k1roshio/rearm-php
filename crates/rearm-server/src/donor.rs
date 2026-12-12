@@ -1,6 +1,7 @@
 //! Shared warm PHP donor: boots Laravel once, then `pcntl_fork`s children for scale-up.
 
 use crate::config::Config;
+use crate::process::{ProcessHandle, ProcessRegistry};
 use crate::worker::Worker;
 use anyhow::{anyhow, Context, Result};
 use rearm_protocol::RequestFrame;
@@ -31,6 +32,7 @@ impl DonorHandle {
     /// Cold-boot one PHP process that only handles control `fork` / `shutdown`.
     pub async fn start(config: &Config) -> Result<Self> {
         tokio::fs::create_dir_all(&config.sock_dir).await?;
+        let processes = Arc::new(ProcessRegistry::new(1));
         let mut worker = Worker::new(
             0,
             &config.sock_dir,
@@ -38,6 +40,7 @@ impl DonorHandle {
             config.worker_script.clone(),
             config.app_root.clone(),
             "donor",
+            processes,
         );
         worker.start().await.context("start PHP donor worker")?;
         info!(
@@ -118,11 +121,9 @@ impl DonorHandle {
             .await
             .with_context(|| format!("connect to forked worker pid={pid}"))
         {
-            // Child never listened — reap so we do not leak PHP processes.
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
+            // attach_forked already force-kills on connect failure; identity-safe
+            // second attempt covers races where registration was cleared first.
+            let _ = ProcessHandle::from_pid(pid).kill_if_same();
             return Err(err);
         }
         Ok(())

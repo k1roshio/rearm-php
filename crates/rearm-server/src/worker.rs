@@ -1,8 +1,9 @@
+use crate::process::{ProcessHandle, ProcessRegistry};
 use crate::protocol_io::{read_response, write_frame, write_request};
 use anyhow::{anyhow, Result};
 use rearm_protocol::RequestFrame;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::process::Child;
@@ -43,8 +44,8 @@ pub struct Worker {
     pub child: Option<Child>,
     /// PID when created by PHP `pcntl_fork` (no Rust Child handle).
     pub forked_pid: Option<u32>,
-    /// Last known OS pid for force-kill without holding the worker mutex (0 = none).
-    pub live_pid: AtomicU32,
+    /// Supervisor process registry (shared with the pool force-kill path).
+    processes: Arc<ProcessRegistry>,
     pub stream: Option<WorkerStream>,
     pub requests_handled: u64,
     /// Last RSS sample from the pool monitor (avoids `/proc` on the request path).
@@ -59,6 +60,7 @@ impl Worker {
         worker_script: PathBuf,
         app_root: PathBuf,
         sock_prefix: &str,
+        processes: Arc<ProcessRegistry>,
     ) -> Self {
         let sock_path = sock_dir.join(format!("{sock_prefix}-{id}.sock"));
         Self {
@@ -69,7 +71,7 @@ impl Worker {
             app_root,
             child: None,
             forked_pid: None,
-            live_pid: AtomicU32::new(0),
+            processes,
             stream: None,
             requests_handled: 0,
             cached_rss_mb: None,
@@ -81,19 +83,12 @@ impl Worker {
             .or_else(|| self.child.as_ref().and_then(|c| c.id()))
     }
 
-    pub(crate) fn publish_live_pid(&self) {
-        self.live_pid
-            .store(self.pid().unwrap_or(0), Ordering::Release);
-    }
-
-    /// Kill a managed PHP worker by pid without needing the Worker lock.
-    pub fn force_kill_pid(pid: u32) {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(pid as i32, libc::SIGKILL);
+    fn publish_process(&self) {
+        if let Some(pid) = self.pid() {
+            self.processes.register(self.id, pid);
+        } else {
+            self.processes.clear(self.id);
         }
-        #[cfg(not(unix))]
-        let _ = pid;
     }
 
     /// Spawn the PHP process and wait until the socket accepts connections.
@@ -161,10 +156,16 @@ impl Worker {
             self.cached_rss_mb = None;
             self.requests_handled = 0;
             self.stream = None;
-            self.publish_live_pid();
+            // Register before connect retry so force-kill can find the child.
+            self.publish_process();
 
-            self.connect_with_retry(Duration::from_secs(10)).await?;
-            Ok(())
+            match self.connect_with_retry(Duration::from_secs(10)).await {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    self.force_kill();
+                    Err(err)
+                }
+            }
         }
     }
 
@@ -185,10 +186,18 @@ impl Worker {
             self.requests_handled = 0;
             self.cached_rss_mb = None;
             self.stream = None;
-            self.publish_live_pid();
-            self.connect_with_retry(Duration::from_secs(10)).await?;
-            info!(worker = self.id, pid, "attached forked PHP worker");
-            Ok(())
+            // Register before connect retry so force-kill can find the child.
+            self.publish_process();
+            match self.connect_with_retry(Duration::from_secs(10)).await {
+                Ok(()) => {
+                    info!(worker = self.id, pid, "attached forked PHP worker");
+                    Ok(())
+                }
+                Err(err) => {
+                    self.force_kill();
+                    Err(err)
+                }
+            }
         }
     }
 
@@ -353,9 +362,11 @@ impl Worker {
         if let Some(pid) = self.forked_pid.take() {
             // Forked workers are children of the PHP donor, not of this process.
             // Do not waitpid here (ECHILD even while alive). Donor reaps via SIGCHLD.
-            Self::force_kill_pid(pid);
+            if let Err(err) = ProcessHandle::from_pid(pid).kill_if_same() {
+                warn!(worker = self.id, pid, %err, "forked worker force-kill skipped");
+            }
         }
-        self.live_pid.store(0, Ordering::Release);
+        self.processes.clear(self.id);
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&self.sock_path);
@@ -396,6 +407,7 @@ impl Worker {
             self.forked_pid = None;
             self.stream = None;
             self.cached_rss_mb = None;
+            self.processes.clear(self.id);
             return true;
         }
         !self.is_alive()

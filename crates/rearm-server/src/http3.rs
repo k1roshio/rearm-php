@@ -1,4 +1,4 @@
-use crate::admission::{EgressGuard, RequestGuard};
+use crate::admission::RequestGuard;
 use crate::handler::{handle_request_with_admitted_body, AppState, HandledRequest, TransportInfo};
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -268,7 +268,7 @@ async fn handle_connection(
             accepted = h3_conn.accept() => {
                 match accepted {
                     Ok(Some(resolver)) => {
-                        let (req, stream) = resolver
+                        let (req, stream) = resolve
                             .resolve_request()
                             .await
                             .context("resolve h3 request")?;
@@ -370,7 +370,7 @@ where
     };
     req_guard.release_ingress_to(body_bytes.len());
 
-    let HandledRequest { response, egress } = handle_request_with_admitted_body(
+    let HandledRequest { response, payload } = handle_request_with_admitted_body(
         state,
         remote,
         parts,
@@ -382,8 +382,8 @@ where
         },
     )
     .await;
-    // Keep egress until after QUIC send completes.
-    send_h3_response(&mut stream, response, egress).await
+    // Owner-backed payload keeps egress charged through send/finish/drop.
+    send_h3_response(&mut stream, response, payload).await
 }
 
 enum BodyReadError {
@@ -430,17 +430,24 @@ where
 async fn send_h3_response<T>(
     stream: &mut h3::server::RequestStream<T, Bytes>,
     response: Response<Body>,
-    egress: Option<EgressGuard>,
+    payload: Option<Bytes>,
 ) -> Result<()>
 where
     T: h3::quic::RecvStream + h3::quic::SendStream<Bytes>,
 {
     let (parts, body) = response.into_parts();
-    let collected = body
-        .collect()
-        .await
-        .context("collect response body")?
-        .to_bytes();
+    // Prefer owner-backed payload so collect cannot detach egress from Bytes.
+    let collected = match payload {
+        Some(bytes) => {
+            drop(body);
+            bytes
+        }
+        None => body
+            .collect()
+            .await
+            .context("collect response body")?
+            .to_bytes(),
+    };
 
     let mut h3_res = Response::from_parts(parts, ());
     h3_res.headers_mut().remove(header::CONNECTION);
@@ -459,7 +466,7 @@ where
         .await
         .context("send h3 response headers")?;
     if !collected.is_empty() {
-        // Bounded chunks so a cancel can drop mid-send with egress still held.
+        // Bounded chunks; slices share the owner so egress stays charged.
         const CHUNK: usize = 64 * 1024;
         let mut offset = 0;
         while offset < collected.len() {
@@ -472,6 +479,6 @@ where
         }
     }
     stream.finish().await.context("finish h3 response")?;
-    drop(egress);
+    drop(collected);
     Ok(())
 }

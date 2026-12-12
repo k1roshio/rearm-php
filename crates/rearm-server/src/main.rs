@@ -7,6 +7,7 @@ mod http1;
 mod http3;
 mod multipart;
 mod pool;
+mod process;
 mod protocol_io;
 mod static_files;
 mod worker;

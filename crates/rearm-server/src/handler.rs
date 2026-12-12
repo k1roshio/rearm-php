@@ -1,8 +1,6 @@
 use crate::admission::{Admission, AdmissionReject, EgressGuard, RequestGuard};
-use crate::compress::{apply_encoding_headers, maybe_compress};
-use crate::config::Config;
-#[cfg(test)]
-use crate::config::CompressMode;
+use crate::compress::{apply_encoding_headers, maybe_compress, MIN_COMPRESS_BYTES};
+use crate::config::{CompressMode, Config};
 use crate::multipart::{self, is_multipart, UploadCleanup};
 use crate::pool::PoolSet;
 use crate::static_files;
@@ -12,52 +10,37 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, St
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
-use http_body::Frame;
 use rearm_protocol::RequestFrame;
 use std::collections::HashMap;
-use std::convert::Infallible;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use tracing::error;
 use uuid::Uuid;
 
-/// Response plus optional egress permit (H3 holds it until send completes).
+/// Response plus optional owner-backed payload (permit lives inside `Bytes` owner).
 pub struct HandledRequest {
     pub response: Response,
-    pub egress: Option<EgressGuard>,
+    /// `Some` for PHP responses: H3 must send from this (not a re-collected Body).
+    /// Clones share the egress owner until the last drop.
+    pub payload: Option<Bytes>,
 }
 
-/// Body that keeps an egress permit alive until the transport drops/polls it out.
-struct GuardedBytesBody {
-    data: Option<Bytes>,
+/// Vec + egress permit glued so clones/slices of `Bytes` keep the charge alive.
+struct OwnedEgressBody {
+    data: Vec<u8>,
     _guard: EgressGuard,
 }
 
-impl http_body::Body for GuardedBytesBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.data.take() {
-            Some(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
-            None => Poll::Ready(None),
-        }
+impl AsRef<[u8]> for OwnedEgressBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
     }
+}
 
-    fn is_end_stream(&self) -> bool {
-        self.data.is_none()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        match &self.data {
-            Some(data) => http_body::SizeHint::with_exact(data.len() as u64),
-            None => http_body::SizeHint::with_exact(0),
-        }
-    }
+fn owned_egress_bytes(data: Vec<u8>, guard: EgressGuard) -> Bytes {
+    Bytes::from_owner(OwnedEgressBody {
+        data,
+        _guard: guard,
+    })
 }
 
 /// Shared application state for HTTP/1.1 and HTTP/3.
@@ -111,48 +94,15 @@ pub async fn handle_request_with_transport(
     }
 }
 
-/// HTTP/1: move egress into the body so Hyper holds it until send/drop.
+/// HTTP/1: body is already owner-backed `Bytes` (egress drops with last clone).
 fn finalize_http1(handled: HandledRequest) -> Response {
-    let HandledRequest { response, egress } = handled;
-    let Some(egress) = egress else {
+    let HandledRequest { response, payload } = handled;
+    let Some(payload) = payload else {
         return response;
     };
-    let (parts, body) = response.into_parts();
-    // PHP responses are fully buffered; take Content-Length as the byte count.
-    let len = parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
-    // Body was built as Body::from(Vec); collect via size is not available sync.
-    // Rebuild from empty+guard only if empty; otherwise keep polling via wrapper
-    // that reads the existing body once through a side channel — use known bytes
-    // stored in extensions by forward_and_respond.
-    if let Some(bytes) = parts.extensions.get::<BufferedBodyBytes>() {
-        let data = bytes.0.clone();
-        let mut parts = parts;
-        parts.extensions.remove::<BufferedBodyBytes>();
-        return Response::from_parts(
-            parts,
-            Body::new(GuardedBytesBody {
-                data: Some(data),
-                _guard: egress,
-            }),
-        );
-    }
-    let _ = (body, len);
-    Response::from_parts(
-        parts,
-        Body::new(GuardedBytesBody {
-            data: Some(Bytes::new()),
-            _guard: egress,
-        }),
-    )
+    let (parts, _old_body) = response.into_parts();
+    Response::from_parts(parts, Body::from(payload))
 }
-
-#[derive(Clone)]
-struct BufferedBodyBytes(Bytes);
 
 /// HTTP/3 path: body already read under admission; egress returned for send ownership.
 pub async fn handle_request_with_admitted_body(
@@ -169,7 +119,7 @@ pub async fn handle_request_with_admitted_body(
     if method == Method::GET && path == "/__rearm/health" {
         return HandledRequest {
             response: health_response(),
-            egress: None,
+            payload: None,
         };
     }
     if method == Method::GET && path == "/__rearm/metrics" {
@@ -185,12 +135,12 @@ pub async fn handle_request_with_admitted_body(
                     "Unauthorized",
                 )
                     .into_response(),
-                egress: None,
+                payload: None,
             };
         }
         return HandledRequest {
             response: metrics_response(state, parts.uri.query()).await,
-            egress: None,
+            payload: None,
         };
     }
     if let Some(static_res) =
@@ -198,7 +148,7 @@ pub async fn handle_request_with_admitted_body(
     {
         return HandledRequest {
             response: static_res,
-            egress: None,
+            payload: None,
         };
     }
 
@@ -206,7 +156,7 @@ pub async fn handle_request_with_admitted_body(
         Ok(handled) => handled,
         Err(err) => HandledRequest {
             response: map_dispatch_err(err),
-            egress: None,
+            payload: None,
         },
     }
 }
@@ -456,7 +406,7 @@ async fn dispatch_php(
             if msg.contains("too large") || msg.contains("too many parts") {
                 anyhow::anyhow!("multipart payload too large: {msg}")
             } else {
-                err
+                er
             }
         })?;
         (
@@ -544,7 +494,7 @@ async fn dispatch_php_prepared(
             if msg.contains("too large") || msg.contains("too many parts") {
                 anyhow::anyhow!("multipart payload too large: {msg}")
             } else {
-                err
+                er
             }
         })?;
         // Raw buffer is gone; keep ingress for remaining form strings only.
@@ -609,6 +559,21 @@ async fn forward_and_respond(
         .forward(&route_path, frame, uploads, req_guard)
         .await?;
 
+    // Charge the raw PHP body before defer/compress so parked responses hold budget.
+    let raw_len = php_response.body.len();
+    req_guard
+        .try_charge_egress(raw_len)
+        .map_err(map_admission_err)?;
+
+    // Staging reservation when compression may allocate a second buffer.
+    let mut staging = 0usize;
+    if state.config.compress != CompressMode::Off
+        && raw_len >= MIN_COMPRESS_BYTES
+        && req_guard.try_charge_egress(raw_len).is_ok()
+    {
+        staging = raw_len;
+    }
+
     if let Some(total) = take_defer_ms(&mut php_response.headers, state.config.defer_max_ms) {
         park_client(total, state.config.defer_chunk_ms_effective()).await;
     }
@@ -635,22 +600,33 @@ async fn forward_and_respond(
         }
     }
 
-    let (body, encoding) = maybe_compress(
-        state.config.compress,
-        &request_headers,
-        &headers,
-        php_response.body,
-    );
+    let (body, encoding) = if staging > 0 {
+        maybe_compress(
+            state.config.compress,
+            &request_headers,
+            &headers,
+            php_response.body,
+        )
+    } else {
+        maybe_compress(
+            CompressMode::Off,
+            &request_headers,
+            &headers,
+            php_response.body,
+        )
+    };
     apply_encoding_headers(&mut headers, encoding);
 
-    // Charge actual staged bytes (post-compression), then split egress ownership.
-    req_guard
-        .try_charge_egress(body.len())
-        .map_err(map_admission_err)?;
-    let egress = req_guard.take_egress();
-    drop(req_guard); // release ingress/disk/inflight; egress lives until send/drop
+    if body.len() > raw_len {
+        req_guard
+            .try_charge_egress(body.len() - raw_len)
+            .map_err(map_admission_err)?;
+    }
 
-    let bytes = Bytes::from(body);
+    let egress = req_guard.take_egress();
+    drop(req_guard); // release ingress/disk/inflight; egress lives in Bytes owne
+
+    let bytes = owned_egress_bytes(body, egress);
     headers.insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&bytes.len().to_string()).unwrap_or(HeaderValue::from_static("0")),
@@ -666,11 +642,10 @@ async fn forward_and_respond(
     let mut res = Response::new(Body::from(bytes.clone()));
     *res.status_mut() = status;
     *res.headers_mut() = headers;
-    res.extensions_mut().insert(BufferedBodyBytes(bytes));
 
     Ok(HandledRequest {
         response: res,
-        egress: Some(egress),
+        payload: Some(bytes),
     })
 }
 
@@ -821,7 +796,34 @@ pub async fn axum_entry(State(state): State<AppState>, req: Request<Body>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
     use rearm_protocol::ResponseFrame;
+
+    #[tokio::test]
+    async fn owner_backed_egress_survives_body_drop() {
+        let admission = Admission::new(4, 1024 * 1024, 1024 * 1024, 1024, 4);
+        let mut req_guard = admission.try_begin_request(0).unwrap();
+        req_guard.try_charge_egress(5).unwrap();
+        let egress = req_guard.take_egress();
+        drop(req_guard);
+        assert_eq!(admission.egress_bytes(), 5);
+
+        let payload = owned_egress_bytes(b"hello".to_vec(), egress);
+        let response = Response::new(Body::from(payload.clone()));
+        let handled = HandledRequest {
+            response,
+            payload: Some(payload),
+        };
+        let response = finalize_http1(handled);
+        let (_parts, body) = response.into_parts();
+        // Collect yields the same owner-backed Bytes; drop Body first.
+        let frame = BodyExt::collect(body).await.unwrap().to_bytes();
+        // Egress must stay charged while retained Bytes (frame) lives.
+        assert_eq!(admission.egress_bytes(), 5);
+        assert_eq!(&frame[..], b"hello");
+        drop(frame);
+        assert_eq!(admission.egress_bytes(), 0);
+    }
 
     #[test]
     fn set_cookie_lines_become_separate_headers() {
