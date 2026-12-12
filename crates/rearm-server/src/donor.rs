@@ -63,13 +63,15 @@ struct PendingFork {
     /// `pool_key:slot_id` — unique across short/long pools sharing one donor.
     slot_key: String,
     /// Scheduler start incarnation; stale ACK/Abort must not touch a new generation.
-    #[allow(dead_code)]
     slot_generation: u64,
     #[allow(dead_code)]
     sock: String,
-    /// True once the FORK control frame was handed to the donor stream.
+    /// True once we enter the donor RPC await (PossiblySent — not wire proof).
     #[allow(dead_code)]
     fork_sent: bool,
+    /// Child PID from FORK response (for pin/ACK identity checks).
+    #[allow(dead_code)]
+    child_pid: Option<u32>,
 }
 
 /// Process-wide donor used by every WorkerPool (short and long).
@@ -80,6 +82,8 @@ pub struct DonorHandle {
     effective: Arc<AtomicBool>,
     fork_ops: Arc<AtomicU64>,
     fork_fallbacks: Arc<AtomicU64>,
+    /// Negotiated donor epoch (0 = unset; fixed for the donor process session).
+    donor_epoch: Arc<AtomicU64>,
     /// Ops that must be aborted/reconciled before cold spawn or Empty.
     pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
 }
@@ -100,8 +104,11 @@ struct ForkResponseBody {
     #[serde(default)]
     tombstone: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     epoch: Option<u64>,
+    #[serde(default)]
+    identity_pinned: Option<bool>,
+    #[serde(default)]
+    reaped: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,7 +122,6 @@ struct ForkControlBody {
     #[serde(default)]
     reaped: Option<bool>,
     #[serde(default)]
-    #[allow(dead_code)]
     pid: Option<u32>,
     #[serde(default)]
     acked: Option<bool>,
@@ -126,6 +132,8 @@ struct ForkControlBody {
     #[serde(default)]
     #[allow(dead_code)]
     tombstone: bool,
+    #[serde(default)]
+    identity_pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +147,7 @@ enum ControlKind {
 /// Fail-closed parse of a control response for a known operation_id.
 fn parse_control_outcome(
     expected_op: &str,
+    expected_epoch: Option<u64>,
     body: &ForkControlBody,
     kind: ControlKind,
 ) -> ForkOutcome {
@@ -147,9 +156,13 @@ fn parse_control_outcome(
         Some(_) => return ForkOutcome::Unknown,
         None => return ForkOutcome::Unknown, // mandatory op_id
     }
-    // Epoch is mandatory on every control response once present in the wire.
-    if body.epoch.is_none() {
+    let Some(epoch) = body.epoch else {
         return ForkOutcome::Unknown;
+    };
+    if let Some(expected) = expected_epoch {
+        if epoch != expected {
+            return ForkOutcome::Unknown;
+        }
     }
     let Some(raw) = body.outcome.as_deref() else {
         return ForkOutcome::Unknown; // no legacy ok/acked inference
@@ -184,7 +197,8 @@ fn parse_control_outcome(
             ControlKind::Ack | ControlKind::Pin => ForkOutcome::Unknown,
         },
         ForkOutcome::NeverCreated => {
-            if body.ok && body.reaped.unwrap_or(true) {
+            // Require explicit reaped=true — missing field is Unknown.
+            if body.ok && body.reaped == Some(true) {
                 ForkOutcome::NeverCreated
             } else {
                 ForkOutcome::Unknown
@@ -192,7 +206,8 @@ fn parse_control_outcome(
         }
         ForkOutcome::Pending => match kind {
             ControlKind::Pin => {
-                if body.ok {
+                // Pin release proof: ok + pending + identity_pinned=false + matching pid.
+                if body.ok && body.identity_pinned == Some(false) {
                     ForkOutcome::Pending
                 } else {
                     ForkOutcome::Unknown
@@ -241,8 +256,32 @@ impl DonorHandle {
             effective: Arc::new(AtomicBool::new(true)),
             fork_ops: Arc::new(AtomicU64::new(0)),
             fork_fallbacks: Arc::new(AtomicU64::new(0)),
+            donor_epoch: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(StdMutex::new(HashMap::new())),
         })
+    }
+
+    fn session_epoch(&self) -> Option<u64> {
+        let e = self.donor_epoch.load(Ordering::Relaxed);
+        if e == 0 {
+            None
+        } else {
+            Some(e)
+        }
+    }
+
+    /// Bind or verify donor epoch from a wire response.
+    fn accept_epoch(&self, epoch: u64) -> Result<(), anyhow::Error> {
+        match self
+            .donor_epoch
+            .compare_exchange(0, epoch, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => Ok(()),
+            Err(prev) if prev == epoch => Ok(()),
+            Err(prev) => Err(anyhow!(
+                "donor epoch mismatch: wire={epoch} session={prev}"
+            )),
+        }
     }
 
     pub fn is_effective(&self) -> bool {
@@ -312,6 +351,7 @@ impl DonorHandle {
                     slot_generation,
                     sock: sock.clone(),
                     fork_sent: false,
+                    child_pid: None,
                 },
             );
         }
@@ -459,10 +499,15 @@ impl DonorHandle {
         }
 
         if parsed.outcome.as_deref() == Some("never_created") {
-            // Definite NeverCreated (capacity / sigmask / fork fail) — no Abort.
-            self.finish_op(target, &operation_id, ForkOutcome::NeverCreated);
+            // Definite NeverCreated requires explicit reaped proof.
+            let outcome = if parsed.reaped == Some(true) {
+                ForkOutcome::NeverCreated
+            } else {
+                ForkOutcome::Unknown
+            };
+            self.finish_op(target, &operation_id, outcome);
             return Err(ForkError::new(
-                ForkOutcome::NeverCreated,
+                outcome,
                 anyhow!(
                     "donor fork never_created: {}",
                     parsed.error.unwrap_or_else(|| "unknown".into())
@@ -476,7 +521,8 @@ impl DonorHandle {
                 .as_deref()
                 .map(ForkOutcome::from_php)
                 .unwrap_or(ForkOutcome::Unknown);
-            let outcome = if php_out == ForkOutcome::NeverCreated {
+            let outcome = if php_out == ForkOutcome::NeverCreated && parsed.reaped == Some(true)
+            {
                 ForkOutcome::NeverCreated
             } else {
                 self.abort_until_terminal(&operation_id)
@@ -520,6 +566,46 @@ impl DonorHandle {
             ));
         };
 
+        // Incompatible / old driver without identity pin — refuse before pidfd_open.
+        if parsed.identity_pinned != Some(true) {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            self.finish_op(target, &operation_id, outcome);
+            return Err(ForkError::new(
+                outcome,
+                anyhow!("donor fork missing identity_pinned=true; refusing register"),
+            ));
+        }
+
+        let Some(epoch) = parsed.epoch else {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            self.finish_op(target, &operation_id, outcome);
+            return Err(ForkError::new(
+                outcome,
+                anyhow!("donor fork missing epoch"),
+            ));
+        };
+        if let Err(err) = self.accept_epoch(epoch) {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            self.finish_op(target, &operation_id, outcome);
+            return Err(ForkError::new(outcome, err));
+        }
+
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = pending.get_mut(&operation_id) {
+                p.child_pid = Some(pid);
+            }
+        }
+
         if parsed.replay {
             warn!(
                 worker = target.id,
@@ -544,8 +630,16 @@ impl DonorHandle {
 
         match self.control_op("fork-pin", &operation_id).await {
             Ok(body) => {
-                let pin_out = parse_control_outcome(&operation_id, &body, ControlKind::Pin);
-                if pin_out != ForkOutcome::Pending {
+                let pin_out = parse_control_outcome(
+                    &operation_id,
+                    self.session_epoch(),
+                    &body,
+                    ControlKind::Pin,
+                );
+                if pin_out != ForkOutcome::Pending
+                    || body.identity_pinned != Some(false)
+                    || body.pid != Some(pid)
+                {
                     let outcome = self
                         .abort_until_terminal(&operation_id)
                         .await
@@ -557,10 +651,14 @@ impl DonorHandle {
                         } else {
                             ForkOutcome::Unknown
                         },
-                        anyhow!("fork-pin not pending (got {pin_out:?})"),
+                        anyhow!(
+                            "fork-pin proof failed (out={pin_out:?} pinned={:?} pid={:?})",
+                            body.identity_pinned,
+                            body.pid
+                        ),
                     ));
                 }
-                // Child exited under pin (zombie held) — refuse connect of a dead worker.
+                // Child exited under pin — refuse connect of a dead worker.
                 if body.reaped == Some(true) {
                     let outcome = self
                         .abort_until_terminal(&operation_id)
@@ -633,13 +731,23 @@ impl DonorHandle {
     async fn confirm_commit(&self, operation_id: &str) -> Result<ForkOutcome, ForkError> {
         match self.control_op("fork-ack", operation_id).await {
             Ok(body) => {
-                let outcome = parse_control_outcome(operation_id, &body, ControlKind::Ack);
+                let outcome = parse_control_outcome(
+                    operation_id,
+                    self.session_epoch(),
+                    &body,
+                    ControlKind::Ack,
+                );
                 if outcome == ForkOutcome::Committed {
                     return Ok(ForkOutcome::Committed);
                 }
                 match self.control_op("fork-status", operation_id).await {
                     Ok(st) => {
-                        let st_out = parse_control_outcome(operation_id, &st, ControlKind::Status);
+                        let st_out = parse_control_outcome(
+                            operation_id,
+                            self.session_epoch(),
+                            &st,
+                            ControlKind::Status,
+                        );
                         if st_out == ForkOutcome::Committed {
                             return Ok(ForkOutcome::Committed);
                         }
@@ -656,7 +764,12 @@ impl DonorHandle {
             }
             Err(err) => match self.control_op("fork-status", operation_id).await {
                 Ok(st) => {
-                    let st_out = parse_control_outcome(operation_id, &st, ControlKind::Status);
+                    let st_out = parse_control_outcome(
+                        operation_id,
+                        self.session_epoch(),
+                        &st,
+                        ControlKind::Status,
+                    );
                     if st_out == ForkOutcome::Committed {
                         return Ok(ForkOutcome::Committed);
                     }
@@ -679,9 +792,15 @@ impl DonorHandle {
         for _ in 0..3 {
             match self.control_op("fork-abort", operation_id).await {
                 Ok(body) => {
-                    last = parse_control_outcome(operation_id, &body, ControlKind::Abort);
-                    if last == ForkOutcome::Committed {
-                        // Committed tombstone: do not kill; no cold fallback.
+                    last = parse_control_outcome(
+                        operation_id,
+                        self.session_epoch(),
+                        &body,
+                        ControlKind::Abort,
+                    );
+                    // STATUS-style committed on abort response is Unknown from parser;
+                    // if PHP returns committed tombstone via abort, treat as no cold.
+                    if body.outcome.as_deref() == Some("committed") {
                         return Ok(ForkOutcome::Unknown);
                     }
                     if last.allows_cold_fallback() {
@@ -701,9 +820,20 @@ impl DonorHandle {
     fn finish_op_committed(&self, target: &mut Worker, operation_id: &str) {
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = pending.get(operation_id) {
+                if p.slot_generation != target.start_generation {
+                    warn!(
+                        %operation_id,
+                        pending_gen = p.slot_generation,
+                        target_gen = target.start_generation,
+                        "committed finish generation mismatch; refusing clear"
+                    );
+                    return;
+                }
+            }
             pending.remove(operation_id);
         }
-        target.clear_fork_resolving_only();
+        target.clear_fork_resolving_only(operation_id);
         // Best-effort: allow PHP to GC tombstone after Rust accepted Committed.
         let donor = self.clone();
         let op = operation_id.to_string();
@@ -718,12 +848,24 @@ impl DonorHandle {
             ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated | ForkOutcome::Committed
         ) {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.remove(operation_id);
+            if let Some(p) = pending.get(operation_id) {
+                if p.slot_generation != target.start_generation {
+                    warn!(
+                        %operation_id,
+                        pending_gen = p.slot_generation,
+                        target_gen = target.start_generation,
+                        ?outcome,
+                        "finish_op generation mismatch; leaving pending"
+                    );
+                } else {
+                    pending.remove(operation_id);
+                }
+            }
         }
         if outcome.allows_cold_fallback() {
             target.clear_failed_attach();
         } else {
-            target.quarantine_failed_attach();
+            target.quarantine_failed_attach(Some(operation_id));
         }
         if matches!(
             outcome,
@@ -910,104 +1052,130 @@ mod tests {
         assert_eq!(ForkOutcome::from_php("bogus"), ForkOutcome::Unknown);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn body(
+        op: Option<&str>,
+        outcome: &str,
+        epoch: Option<u64>,
+        ok: bool,
+        acked: Option<bool>,
+        reaped: Option<bool>,
+        pid: Option<u32>,
+        identity_pinned: Option<bool>,
+    ) -> ForkControlBody {
+        ForkControlBody {
+            ok,
+            error: None,
+            outcome: Some(outcome.into()),
+            reaped,
+            pid,
+            acked,
+            operation_id: op.map(str::to_string),
+            epoch,
+            tombstone: false,
+            identity_pinned,
+        }
+    }
+
     #[test]
     fn control_parse_fail_closed() {
         let op = "op-1";
-        // Missing operation_id
-        let body = ForkControlBody {
-            ok: true,
-            error: None,
-            outcome: Some("committed".into()),
-            reaped: None,
-            pid: Some(1),
-            acked: Some(true),
-            operation_id: None,
-            epoch: None,
-            tombstone: false,
-        };
         assert_eq!(
-            parse_control_outcome(op, &body, ControlKind::Ack),
+            parse_control_outcome(op, None, &body(None, "committed", None, true, Some(true), None, Some(1), None), ControlKind::Ack),
             ForkOutcome::Unknown
         );
-        // aborted_reaped without reaped=true
-        let body = ForkControlBody {
-            ok: true,
-            error: None,
-            outcome: Some("aborted_reaped".into()),
-            reaped: Some(false),
-            pid: Some(1),
-            acked: None,
-            operation_id: Some(op.into()),
-            epoch: Some(1),
-            tombstone: false,
-        };
         assert_eq!(
-            parse_control_outcome(op, &body, ControlKind::Abort),
+            parse_control_outcome(
+                op,
+                Some(1),
+                &body(Some(op), "aborted_reaped", Some(1), true, None, Some(false), Some(1), None),
+                ControlKind::Abort
+            ),
             ForkOutcome::Unknown
         );
-        // missing epoch
-        let body = ForkControlBody {
-            ok: true,
-            error: None,
-            outcome: Some("committed".into()),
-            reaped: Some(false),
-            pid: Some(42),
-            acked: Some(true),
-            operation_id: Some(op.into()),
-            epoch: None,
-            tombstone: false,
-        };
         assert_eq!(
-            parse_control_outcome(op, &body, ControlKind::Ack),
+            parse_control_outcome(
+                op,
+                None,
+                &body(Some(op), "committed", None, true, Some(true), Some(false), Some(42), None),
+                ControlKind::Ack
+            ),
             ForkOutcome::Unknown
         );
-        // ACK without mandatory acked=true
-        let body = ForkControlBody {
-            ok: true,
-            error: None,
-            outcome: Some("committed".into()),
-            reaped: Some(false),
-            pid: Some(42),
-            acked: None,
-            operation_id: Some(op.into()),
-            epoch: Some(1),
-            tombstone: false,
-        };
+        // wrong epoch
         assert_eq!(
-            parse_control_outcome(op, &body, ControlKind::Ack),
+            parse_control_outcome(
+                op,
+                Some(9),
+                &body(Some(op), "committed", Some(1), true, Some(true), Some(false), Some(42), None),
+                ControlKind::Ack
+            ),
             ForkOutcome::Unknown
         );
-        // STATUS may omit acked
-        let body = ForkControlBody {
-            ok: true,
-            error: None,
-            outcome: Some("committed".into()),
-            reaped: Some(false),
-            pid: Some(42),
-            acked: None,
-            operation_id: Some(op.into()),
-            epoch: Some(1),
-            tombstone: false,
-        };
         assert_eq!(
-            parse_control_outcome(op, &body, ControlKind::Status),
+            parse_control_outcome(
+                op,
+                Some(1),
+                &body(Some(op), "committed", Some(1), true, None, Some(false), Some(42), None),
+                ControlKind::Ack
+            ),
+            ForkOutcome::Unknown
+        );
+        assert_eq!(
+            parse_control_outcome(
+                op,
+                Some(1),
+                &body(Some(op), "committed", Some(1), true, None, Some(false), Some(42), None),
+                ControlKind::Status
+            ),
             ForkOutcome::Committed
         );
-        // valid committed ACK
-        let body = ForkControlBody {
-            ok: true,
-            error: None,
-            outcome: Some("committed".into()),
-            reaped: Some(false),
-            pid: Some(42),
-            acked: Some(true),
-            operation_id: Some(op.into()),
-            epoch: Some(1),
-            tombstone: false,
-        };
         assert_eq!(
-            parse_control_outcome(op, &body, ControlKind::Ack),
+            parse_control_outcome(
+                op,
+                Some(1),
+                &body(Some(op), "committed", Some(1), true, Some(true), Some(false), Some(42), None),
+                ControlKind::Ack
+            ),
             ForkOutcome::Committed
+        );
+        // NeverCreated requires reaped=true
+        assert_eq!(
+            parse_control_outcome(
+                op,
+                Some(1),
+                &body(Some(op), "never_created", Some(1), true, None, None, None, None),
+                ControlKind::Abort
+            ),
+            ForkOutcome::Unknown
+        );
+        assert_eq!(
+            parse_control_outcome(
+                op,
+                Some(1),
+                &body(Some(op), "never_created", Some(1), true, None, Some(true), None, None),
+                ControlKind::Abort
+            ),
+            ForkOutcome::NeverCreated
+        );
+        // Pin requires identity_pinned=false
+        assert_eq!(
+            parse_control_outcome(
+                op,
+                Some(1),
+                &body(Some(op), "pending", Some(1), true, None, Some(false), Some(7), None),
+                ControlKind::Pin
+            ),
+            ForkOutcome::Unknown
+        );
+        assert_eq!(
+            parse_control_outcome(
+                op,
+                Some(1),
+                &body(Some(op), "pending", Some(1), true, None, Some(false), Some(7), Some(false)),
+                ControlKind::Pin
+            ),
+            ForkOutcome::Pending
         );
     }
 }

@@ -69,19 +69,20 @@ final class Worker
     private array $pendingIdentityPinned = [];
 
     /**
-     * Exit observed (kill 0 / ESRCH) while still pinned — zombie held until pin release.
-     *
-     * @var array<string, bool>
-     */
-    private array $pendingExitObserved = [];
-
-    /**
-     * Pending children already waitpid'd (op_id → true).
-     * PID must not be signaled again; Abort treats as aborted_reaped.
+     * Pending children already waitpid'd by us (op_id → true).
+     * Only set after waitpid returned this exact PID — never on EINTR/ECHILD alone.
      *
      * @var array<string, bool>
      */
     private array $pendingAlreadyReaped = [];
+
+    /**
+     * Committed warm workers still parented by the donor (pid → true).
+     * Target-specific waitpid works even while another op is identity-pinned.
+     *
+     * @var array<int, true>
+     */
+    private array $committedChildPids = [];
 
     /**
      * Terminal tombstones (op_id → payload). Evicted only after Rust fork-forget
@@ -270,7 +271,9 @@ final class Worker
             return false;
         }
         // Restore exact previous mask (do not unconditional UNBLOCK).
-        @pcntl_sigprocmask(SIG_SETMASK, $old);
+        if (! @pcntl_sigprocmask(SIG_SETMASK, $old)) {
+            return false;
+        }
 
         return true;
     }
@@ -296,12 +299,19 @@ final class Worker
     /**
      * @param  list<int>|null  $oldMask
      */
-    private function restoreSigmask(?array $oldMask): void
+    private function restoreSigmask(?array $oldMask): bool
     {
         if ($oldMask === null || ! function_exists('pcntl_sigprocmask')) {
-            return;
+            return false;
         }
-        @pcntl_sigprocmask(SIG_SETMASK, $oldMask);
+        if (! @pcntl_sigprocmask(SIG_SETMASK, $oldMask)) {
+            $this->sigmaskCapable = false;
+            fwrite(STDERR, "[rearm-worker] donor SIG_SETMASK restore failed; forbids further forks\n");
+
+            return false;
+        }
+
+        return true;
     }
 
     private function hasPinnedPending(): bool
@@ -322,80 +332,91 @@ final class Worker
             $this->pendingForks[$opId],
             $this->pendingAlreadyReaped[$opId],
             $this->pendingIdentityPinned[$opId],
-            $this->pendingExitObserved[$opId],
         );
         if (is_int($pid) && ($this->pendingPidIndex[$pid] ?? null) === $opId) {
             unset($this->pendingPidIndex[$pid]);
         }
     }
 
-    private function observePinnedExits(): void
+    /**
+     * Nonblocking waitpid for one PID.
+     *
+     * @return 'reaped'|'alive'|'unknown'  unknown = EINTR/ECHILD — never proof of reaped
+     */
+    private function tryWaitPid(int $pid): string
     {
-        if (! function_exists('posix_kill')) {
+        if (! function_exists('pcntl_waitpid') || $pid <= 0) {
+            return 'unknown';
+        }
+        $status = 0;
+        $waited = @pcntl_waitpid($pid, $status, WNOHANG);
+        if ($waited === $pid) {
+            return 'reaped';
+        }
+        if ($waited === 0) {
+            return 'alive';
+        }
+
+        // -1: EINTR or ECHILD — do not invent terminal proof.
+        return 'unknown';
+    }
+
+    /**
+     * Record a confirmed waitpid success for a pending op; drop reverse index immediately.
+     */
+    private function markPendingReaped(string $opId, int $pid): void
+    {
+        $this->pendingAlreadyReaped[$opId] = true;
+        if (($this->pendingPidIndex[$pid] ?? null) === $opId) {
+            unset($this->pendingPidIndex[$pid]);
+        }
+        fwrite(STDERR, "[rearm-worker] donor reaped pending op={$opId} pid={$pid}\n");
+    }
+
+    /**
+     * Target-specific reap for every non-pinned child (pending + committed).
+     * Safe while other ops remain identity-pinned (never waitpid(-1) then).
+     */
+    private function reapUnpinnedChildren(): void
+    {
+        if (! function_exists('pcntl_waitpid')) {
             return;
         }
+
         foreach ($this->pendingForks as $opId => $pid) {
-            if (empty($this->pendingIdentityPinned[$opId]) || ! empty($this->pendingExitObserved[$opId])) {
+            if (! empty($this->pendingIdentityPinned[$opId])) {
                 continue;
             }
-            if (! is_int($pid) || $pid <= 0) {
+            if (! empty($this->pendingAlreadyReaped[$opId]) || ! is_int($pid)) {
                 continue;
             }
-            // ESRCH ⇒ exited (or wrong pid); while pinned we do not waitpid.
-            if (! @posix_kill($pid, 0)) {
-                $this->pendingExitObserved[$opId] = true;
-                fwrite(STDERR, "[rearm-worker] donor observed exit while pinned op={$opId} pid={$pid}\n");
+            if ($this->tryWaitPid($pid) === 'reaped') {
+                $this->markPendingReaped($opId, $pid);
+            }
+        }
+
+        foreach (array_keys($this->committedChildPids) as $pid) {
+            if ($this->tryWaitPid($pid) === 'reaped') {
+                unset($this->committedChildPids[$pid]);
+                fwrite(STDERR, "[rearm-worker] donor reaped committed child pid={$pid}\n");
             }
         }
     }
 
     /**
-     * Reap one pending child after pin release. Returns true if waitpid consumed it.
+     * Full sweep: unpinned targets always; waitpid(-1) only when no pins remain.
      */
-    private function reapPendingPid(string $opId, int $pid): bool
-    {
-        if (! function_exists('pcntl_waitpid') || $pid <= 0) {
-            return false;
-        }
-        $status = 0;
-        $waited = @pcntl_waitpid($pid, $status, WNOHANG);
-        if ($waited === $pid) {
-            $this->pendingAlreadyReaped[$opId] = true;
-            fwrite(STDERR, "[rearm-worker] donor reaped pending op={$opId} pid={$pid}\n");
-
-            return true;
-        }
-        if ($waited === -1) {
-            // ECHILD: already reaped elsewhere — treat as reaped for bookkeeping.
-            $this->pendingAlreadyReaped[$opId] = true;
-
-            return true;
-        }
-
-        return false;
-    }
-
     private function reapDonorChildren(): void
     {
         if (! function_exists('pcntl_waitpid')) {
             return;
         }
 
-        $this->observePinnedExits();
+        // Always keep committed / unpinned pending drained — a hung pin must not
+        // leave other workers as zombies.
+        $this->reapUnpinnedChildren();
 
-        // While any identity pin is held, never waitpid(-1): that would free a
-        // pinned PID for reuse before Rust opens pidfd.
         if ($this->hasPinnedPending()) {
-            foreach ($this->pendingForks as $opId => $pid) {
-                if (! empty($this->pendingIdentityPinned[$opId])) {
-                    continue;
-                }
-                if (! empty($this->pendingAlreadyReaped[$opId]) || ! is_int($pid)) {
-                    continue;
-                }
-                $this->reapPendingPid($opId, $pid);
-            }
-
             return;
         }
 
@@ -406,10 +427,10 @@ final class Worker
                 break;
             }
             $opId = $this->pendingPidIndex[$pid] ?? null;
-            if (is_string($opId) && isset($this->pendingForks[$opId])) {
-                $this->pendingAlreadyReaped[$opId] = true;
-                fwrite(STDERR, "[rearm-worker] donor SIGCHLD reaped pending op={$opId} pid={$pid}\n");
+            if (is_string($opId) && isset($this->pendingForks[$opId]) && empty($this->pendingIdentityPinned[$opId])) {
+                $this->markPendingReaped($opId, $pid);
             } else {
+                unset($this->committedChildPids[$pid]);
                 fwrite(STDERR, "[rearm-worker] donor reaped committed/other child pid={$pid}\n");
             }
         }
@@ -789,18 +810,42 @@ final class Worker
         }
 
         $pid = $this->pendingForks[$opId];
-        unset($this->pendingIdentityPinned[$opId]);
+        // Block BEFORE unpin so deferred SIGCHLD cannot free the PID mid-window.
+        $oldMask = $this->blockSigchld();
+        if ($oldMask === null) {
+            return [
+                'status' => 500,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => false,
+                    'operation_id' => $opId,
+                    'outcome' => 'unknown',
+                    'epoch' => $this->donorEpoch,
+                    'pid' => $pid,
+                    'identity_pinned' => ! empty($this->pendingIdentityPinned[$opId]),
+                    'error' => 'sigprocmask block failed; pin not released',
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
 
         $reaped = ! empty($this->pendingAlreadyReaped[$opId]);
-        $exitObserved = ! empty($this->pendingExitObserved[$opId]);
-        if (! $reaped && $exitObserved && is_int($pid)) {
-            // Zombie held under pin — now safe to waitpid (Rust already has pidfd).
-            $oldMask = $this->blockSigchld();
-            try {
-                $reaped = $this->reapPendingPid($opId, $pid);
-            } finally {
-                $this->restoreSigmask($oldMask);
+        try {
+            unset($this->pendingIdentityPinned[$opId]);
+            if (! $reaped && is_int($pid) && $pid > 0) {
+                // Always attempt this child's waitpid after pin release (zombie may
+                // already exist from a delivered SIGCHLD that skipped pinned PIDs).
+                if ($this->tryWaitPid($pid) === 'reaped') {
+                    $this->markPendingReaped($opId, $pid);
+                    $reaped = true;
+                }
             }
+            // Drain committed / other unpinned children without waiting for a new SIGCHLD.
+            $this->reapUnpinnedChildren();
+            if (! $this->hasPinnedPending()) {
+                $this->reapDonorChildren();
+            }
+        } finally {
+            $this->restoreSigmask($oldMask);
         }
 
         fwrite(STDERR, "[rearm-worker] donor pin-release op={$opId} pid={$pid} reaped=".($reaped ? '1' : '0')."\n");
@@ -816,7 +861,6 @@ final class Worker
                 'pid' => $pid,
                 'identity_pinned' => false,
                 'reaped' => $reaped,
-                'exit_observed' => $exitObserved,
             ], JSON_THROW_ON_ERROR),
         ];
     }
@@ -892,44 +936,60 @@ final class Worker
             $outcome = 'unknown';
             fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} missing posix/pcntl\n");
         } else {
-            // Intentional Abort: drop identity pin and reap under SIGCHLD block.
-            unset($this->pendingIdentityPinned[$opId]);
+            // Block FIRST — never kill/unpin without a held SIGCHLD critical section.
             $oldMask = $this->blockSigchld();
-            try {
-                if (! empty($this->pendingAlreadyReaped[$opId])) {
-                    $reaped = true;
-                    fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} already-reaped\n");
-                } elseif (! empty($this->pendingExitObserved[$opId])) {
-                    $reaped = $this->reapPendingPid($opId, $pid);
-                    fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} exit-observed-reap=".($reaped ? '1' : '0')."\n");
-                } else {
-                    $killed = @posix_kill($pid, SIGKILL);
-                    $deadline = hrtime(true) + 2_000_000_000; // 2s monotonic ns
-                    while (hrtime(true) < $deadline) {
-                        $status = 0;
-                        $waited = @pcntl_waitpid($pid, $status, WNOHANG);
-                        if ($waited === $pid) {
-                            $reaped = true;
-                            break;
-                        }
-                        if ($waited === -1) {
-                            // ECHILD without our waitpid success → Unknown (do not claim reaped).
-                            break;
-                        }
-                        usleep(20_000);
-                    }
-                }
-            } finally {
-                $this->restoreSigmask($oldMask);
-            }
-            if ($reaped) {
-                $this->clearPendingOp($opId);
-                $this->rememberForkTombstone($opId, 'aborted_reaped', $pid, true);
-                $outcome = 'aborted_reaped';
+            if ($oldMask === null) {
+                $outcome = 'unknown';
+                fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} sigprocmask block failed; refusing kill\n");
             } else {
-                $outcome = 'pending';
+                try {
+                    unset($this->pendingIdentityPinned[$opId]);
+                    if (! empty($this->pendingAlreadyReaped[$opId])) {
+                        $reaped = true;
+                        fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} already-reaped\n");
+                    } else {
+                        // Try reap first (zombie under former pin); only then SIGKILL.
+                        if ($this->tryWaitPid($pid) === 'reaped') {
+                            $this->markPendingReaped($opId, $pid);
+                            $reaped = true;
+                        } else {
+                            $killed = @posix_kill($pid, SIGKILL);
+                            $deadline = hrtime(true) + 2_000_000_000; // 2s monotonic ns
+                            while (hrtime(true) < $deadline) {
+                                $wait = $this->tryWaitPid($pid);
+                                if ($wait === 'reaped') {
+                                    $this->markPendingReaped($opId, $pid);
+                                    $reaped = true;
+                                    break;
+                                }
+                                if ($wait === 'unknown') {
+                                    // EINTR: retry; ECHILD without our reap: stop — Unknown.
+                                    // Distinguish via a second attempt after brief sleep.
+                                    usleep(1_000);
+                                    $retry = $this->tryWaitPid($pid);
+                                    if ($retry === 'reaped') {
+                                        $this->markPendingReaped($opId, $pid);
+                                        $reaped = true;
+                                    }
+                                    break;
+                                }
+                                usleep(20_000);
+                            }
+                        }
+                    }
+                    $this->reapUnpinnedChildren();
+                } finally {
+                    $this->restoreSigmask($oldMask);
+                }
+                if ($reaped) {
+                    $this->clearPendingOp($opId);
+                    $this->rememberForkTombstone($opId, 'aborted_reaped', $pid, true);
+                    $outcome = 'aborted_reaped';
+                } else {
+                    $outcome = 'pending';
+                }
+                fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} killed=".($killed ? '1' : '0')." reaped=".($reaped ? '1' : '0')." outcome={$outcome}\n");
             }
-            fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} killed=".($killed ? '1' : '0')." reaped=".($reaped ? '1' : '0')." outcome={$outcome}\n");
         }
 
         $ok = ($outcome === 'aborted_reaped' && $reaped) || $outcome === 'never_created';
@@ -1000,8 +1060,24 @@ final class Worker
             ];
         }
 
-        if (! empty($this->pendingAlreadyReaped[$opId]) || ! empty($this->pendingExitObserved[$opId])) {
-            // Child already exited — refuse commit of a dead worker.
+        // Pinned→Committed is forbidden; Rust must fork-pin first.
+        if (! empty($this->pendingIdentityPinned[$opId])) {
+            return [
+                'status' => 409,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => false,
+                    'operation_id' => $opId,
+                    'outcome' => 'pending',
+                    'epoch' => $this->donorEpoch,
+                    'identity_pinned' => true,
+                    'error' => 'ACK refused while identity still pinned; send fork-pin first',
+                    'pid' => $this->pendingForks[$opId],
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        if (! empty($this->pendingAlreadyReaped[$opId])) {
             return [
                 'status' => 409,
                 'headers' => ['content-type' => 'application/json'],
@@ -1011,17 +1087,58 @@ final class Worker
                     'outcome' => 'pending',
                     'epoch' => $this->donorEpoch,
                     'error' => 'pending child already exited before ACK',
-                    'reaped' => ! empty($this->pendingAlreadyReaped[$opId]),
-                    'exit_observed' => ! empty($this->pendingExitObserved[$opId]),
+                    'reaped' => true,
                     'pid' => $this->pendingForks[$opId],
                 ], JSON_THROW_ON_ERROR),
             ];
         }
 
         $pid = $this->pendingForks[$opId];
-        // Commit releases pin: child is now a normal donor grandchild for SIGCHLD.
-        $this->clearPendingOp($opId);
-        $this->rememberForkTombstone($opId, 'committed', $pid, false);
+        $oldMask = $this->blockSigchld();
+        if ($oldMask === null) {
+            return [
+                'status' => 500,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => false,
+                    'operation_id' => $opId,
+                    'outcome' => 'unknown',
+                    'epoch' => $this->donorEpoch,
+                    'pid' => $pid,
+                    'error' => 'sigprocmask block failed; ACK not committed',
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        try {
+            // Final liveness check via waitpid — not kill(0).
+            if (is_int($pid) && $pid > 0 && $this->tryWaitPid($pid) === 'reaped') {
+                $this->markPendingReaped($opId, $pid);
+
+                return [
+                    'status' => 409,
+                    'headers' => ['content-type' => 'application/json'],
+                    'body' => json_encode([
+                        'ok' => false,
+                        'operation_id' => $opId,
+                        'outcome' => 'pending',
+                        'epoch' => $this->donorEpoch,
+                        'error' => 'pending child exited before ACK',
+                        'reaped' => true,
+                        'pid' => $pid,
+                    ], JSON_THROW_ON_ERROR),
+                ];
+            }
+
+            $this->clearPendingOp($opId);
+            if (is_int($pid) && $pid > 0) {
+                $this->committedChildPids[$pid] = true;
+            }
+            $this->rememberForkTombstone($opId, 'committed', $pid, false);
+        } finally {
+            $this->restoreSigmask($oldMask);
+        }
+
         fwrite(STDERR, "[rearm-worker] donor ack op={$opId} pid={$pid}\n");
 
         return [
@@ -1035,6 +1152,7 @@ final class Worker
                 'pid' => $pid,
                 'epoch' => $this->donorEpoch,
                 'reaped' => false,
+                'identity_pinned' => false,
             ], JSON_THROW_ON_ERROR),
         ];
     }
@@ -1077,9 +1195,7 @@ final class Worker
             ];
         }
         if (isset($this->pendingForks[$opId])) {
-            $this->observePinnedExits();
             $already = ! empty($this->pendingAlreadyReaped[$opId]);
-            $exitObserved = ! empty($this->pendingExitObserved[$opId]);
 
             return [
                 'status' => 200,
@@ -1090,7 +1206,6 @@ final class Worker
                     'outcome' => 'pending',
                     'pid' => $this->pendingForks[$opId],
                     'reaped' => $already,
-                    'exit_observed' => $exitObserved,
                     'identity_pinned' => ! empty($this->pendingIdentityPinned[$opId]),
                     'epoch' => $this->donorEpoch,
                 ], JSON_THROW_ON_ERROR),

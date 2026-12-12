@@ -140,7 +140,10 @@ impl Worker {
     }
 
     /// Clear resolving flag after successful commit (process still owned via registration).
-    pub fn clear_fork_resolving_only(&mut self) {
+    pub fn clear_fork_resolving_only(&mut self, expected_op: &str) {
+        if self.fork_op.as_deref() != Some(expected_op) {
+            return;
+        }
         self.fork_resolving = false;
         self.fork_op = None;
     }
@@ -372,9 +375,12 @@ impl Worker {
     }
 
     /// Abort incomplete — keep quarantine so nothing reuses the slot blindly.
-    pub fn quarantine_failed_attach(&mut self) {
+    pub fn quarantine_failed_attach(&mut self, op: Option<&str>) {
         self.stream = None;
         self.fork_resolving = true;
+        if let Some(op) = op {
+            self.fork_op = Some(op.to_string());
+        }
         // Keep registration / forked_pid if present so force paths can still signal.
         self.quarantined = true;
     }
