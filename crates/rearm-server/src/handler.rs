@@ -21,10 +21,35 @@ pub struct AppState {
     pub config: Arc<Config>,
 }
 
+/// Transport metadata owned by the server (never taken from client headers).
+#[derive(Debug, Clone, Copy)]
+pub struct TransportInfo {
+    pub scheme: &'static str,
+    pub protocol: &'static str,
+}
+
+impl Default for TransportInfo {
+    fn default() -> Self {
+        Self {
+            scheme: "http",
+            protocol: "HTTP/1.1",
+        }
+    }
+}
+
 pub async fn handle_request(
     state: AppState,
     remote_addr: String,
     req: Request<Body>,
+) -> Response {
+    handle_request_with_transport(state, remote_addr, req, TransportInfo::default()).await
+}
+
+pub async fn handle_request_with_transport(
+    state: AppState,
+    remote_addr: String,
+    req: Request<Body>,
+    transport: TransportInfo,
 ) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -51,7 +76,7 @@ pub async fn handle_request(
         return static_res;
     }
 
-    match dispatch_php(state, remote_addr, req).await {
+    match dispatch_php(state, remote_addr, req, transport).await {
         Ok(res) => res,
         Err(err) => {
             let request_id = Uuid::new_v4().to_string();
@@ -184,7 +209,13 @@ async fn dispatch_php(
     state: AppState,
     remote_addr: String,
     req: Request<Body>,
+    transport: TransportInfo,
 ) -> anyhow::Result<Response> {
+    // Reject before buffering a large body when the PHP queue is already full.
+    if state.pools.is_admission_saturated() {
+        return Err(anyhow::anyhow!("too many pending requests (queue full)"));
+    }
+
     let (parts, body) = req.into_parts();
     let method = parts.method.as_str().to_string();
     let route_path = parts.uri.path().to_string();
@@ -196,21 +227,12 @@ async fn dispatch_php(
 
     let mut headers_map = header_map_to_string_map(&parts.headers);
     let request_headers = parts.headers.clone();
-    // Internal hints for PHP $_SERVER (not forwarded as client-controlled truth).
-    headers_map
-        .entry("x-rearm-scheme".into())
-        .or_insert_with(|| {
-            if parts.uri.scheme_str() == Some("https") {
-                "https".into()
-            } else {
-                "http".into()
-            }
-        });
-    headers_map
-        .entry("x-rearm-protocol".into())
-        .or_insert_with(|| "HTTP/1.1".into());
+    // Never trust client-supplied X-Rearm-* — strip then set from transport.
+    headers_map.retain(|name, _| !name.to_ascii_lowercase().starts_with("x-rearm-"));
+    headers_map.insert("x-rearm-scheme".into(), transport.scheme.to_string());
+    headers_map.insert("x-rearm-protocol".into(), transport.protocol.to_string());
 
-    let frame = if is_multipart(&parts.headers) {
+    let (frame, upload_cleanup) = if is_multipart(&parts.headers) {
         let reconstructed = Request::from_parts(parts, body);
         let parsed = multipart::parse_multipart(
             reconstructed,
@@ -226,16 +248,20 @@ async fn dispatch_php(
                 err
             }
         })?;
-        RequestFrame {
-            method,
-            uri,
-            headers: headers_map,
-            remote_addr,
-            body: parsed.body,
-            form: Some(parsed.form).filter(|m| !m.is_empty()),
-            files: Some(parsed.files).filter(|f| !f.is_empty()),
-            control: None,
-        }
+        let cleanup = parsed.temp_paths;
+        (
+            RequestFrame {
+                method,
+                uri,
+                headers: headers_map,
+                remote_addr,
+                body: parsed.body,
+                form: Some(parsed.form).filter(|m| !m.is_empty()),
+                files: Some(parsed.files).filter(|f| !f.is_empty()),
+                control: None,
+            },
+            cleanup,
+        )
     } else {
         let limit = state.config.max_body_bytes.max(1);
         let bytes = axum::body::to_bytes(body, limit).await.map_err(|err| {
@@ -246,19 +272,25 @@ async fn dispatch_php(
                 anyhow::anyhow!(err)
             }
         })?;
-        RequestFrame {
-            method,
-            uri,
-            headers: headers_map,
-            remote_addr,
-            body: bytes.to_vec(),
-            form: None,
-            files: None,
-            control: None,
-        }
+        (
+            RequestFrame {
+                method,
+                uri,
+                headers: headers_map,
+                remote_addr,
+                body: bytes.to_vec(),
+                form: None,
+                files: None,
+                control: None,
+            },
+            Vec::new(),
+        )
     };
 
-    let mut php_response = state.pools.forward(&route_path, frame).await?;
+    let mut php_response = state
+        .pools
+        .forward(&route_path, frame, upload_cleanup)
+        .await?;
 
     // Worker is already released. Park the HTTP client in chunked sleeps so a
     // long wait is "sleep again" without dropping the connection.
@@ -459,5 +491,18 @@ mod tests {
             &HeaderMap::new(),
             Some("token=secret")
         ));
+    }
+
+    #[test]
+    fn strips_client_x_rearm_headers_before_transport_insert() {
+        let mut map: HashMap<String, String> = HashMap::new();
+        map.insert("x-rearm-scheme".into(), "https".into());
+        map.insert("host".into(), "example.test".into());
+        map.retain(|name, _| !name.to_ascii_lowercase().starts_with("x-rearm-"));
+        map.insert("x-rearm-scheme".into(), "http".into());
+        map.insert("x-rearm-protocol".into(), "HTTP/1.1".into());
+        assert_eq!(map.get("x-rearm-scheme").unwrap(), "http");
+        assert_eq!(map.get("x-rearm-protocol").unwrap(), "HTTP/1.1");
+        assert_eq!(map.get("host").unwrap(), "example.test");
     }
 }

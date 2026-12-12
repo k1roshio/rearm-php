@@ -36,19 +36,21 @@ pub struct ParsedMultipart {
     pub files: Vec<FileEntry>,
     /// Empty body — file bytes live on disk.
     pub body: Vec<u8>,
+    /// Temp upload paths to delete after PHP finishes (or on cancel).
+    pub temp_paths: Vec<PathBuf>,
 }
 
-/// Tracks files created during parse; deletes them on drop unless `commit`ed.
+/// Tracks files created during parse; deletes them on drop unless paths are taken.
 struct UploadGuard {
     paths: Vec<PathBuf>,
-    committed: bool,
+    taken: bool,
 }
 
 impl UploadGuard {
     fn new() -> Self {
         Self {
             paths: Vec::new(),
-            committed: false,
+            taken: false,
         }
     }
 
@@ -56,14 +58,15 @@ impl UploadGuard {
         self.paths.push(path);
     }
 
-    fn commit(mut self) {
-        self.committed = true;
+    fn take_paths(mut self) -> Vec<PathBuf> {
+        self.taken = true;
+        std::mem::take(&mut self.paths)
     }
 }
 
 impl Drop for UploadGuard {
     fn drop(&mut self) {
-        if self.committed {
+        if self.taken {
             return;
         }
         for path in &self.paths {
@@ -146,7 +149,7 @@ pub async fn parse_multipart(
         }
     }
 
-    guard.commit();
+    parsed.temp_paths = guard.take_paths();
     Ok(parsed)
 }
 
@@ -218,7 +221,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upload_guard_cleans_uncommitted_files() {
+    fn upload_guard_cleans_untaken_files() {
         let dir = std::env::temp_dir().join(format!("rearm-upload-guard-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("orphan.bin");
@@ -233,17 +236,18 @@ mod tests {
     }
 
     #[test]
-    fn upload_guard_keeps_committed_files() {
+    fn upload_guard_take_paths_transfers_ownership() {
         let dir = std::env::temp_dir().join(format!("rearm-upload-keep-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keep.bin");
         std::fs::write(&path, b"x").unwrap();
-        {
+        let paths = {
             let mut guard = UploadGuard::new();
             guard.track(path.clone());
-            guard.commit();
-        }
+            guard.take_paths()
+        };
         assert!(path.exists());
+        assert_eq!(paths, vec![path.clone()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

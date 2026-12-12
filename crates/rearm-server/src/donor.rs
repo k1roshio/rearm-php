@@ -77,8 +77,14 @@ impl DonorHandle {
             // Bound donor control so a hung fork cannot block all scale-up forever.
             match timeout(Duration::from_secs(10), donor.handle(&frame)).await {
                 Ok(Ok(response)) => response,
-                Ok(Err(err)) => return Err(err).context("donor fork control"),
+                Ok(Err(err)) => {
+                    // Drop the stream so the next control frame cannot read a
+                    // half-consumed / stale MessagePack response.
+                    donor.stream = None;
+                    return Err(err).context("donor fork control");
+                }
                 Err(_) => {
+                    donor.stream = None;
                     return Err(anyhow!(
                         "donor fork timed out after 10s (falling back to cold spawn)"
                     ));

@@ -114,6 +114,10 @@ impl Worker {
                     "REARM_UPLOAD_DIR",
                     std::env::var("REARM_UPLOAD_DIR").unwrap_or_else(|_| "/var/www/uploads".into()),
                 )
+                .env(
+                    "REARM_TRUSTED_PROXIES",
+                    std::env::var("REARM_TRUSTED_PROXIES").unwrap_or_default(),
+                )
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
@@ -133,6 +137,7 @@ impl Worker {
             })?;
             self.child = Some(child);
             self.forked_pid = None;
+            self.cached_rss_mb = None;
             self.requests_handled = 0;
             self.stream = None;
 
@@ -156,6 +161,7 @@ impl Worker {
             self.child = None;
             self.forked_pid = Some(pid);
             self.requests_handled = 0;
+            self.cached_rss_mb = None;
             self.stream = None;
             self.connect_with_retry(Duration::from_secs(10)).await?;
             info!(worker = self.id, pid, "attached forked PHP worker");
@@ -319,12 +325,11 @@ impl Worker {
             let _ = child.start_kill();
         }
         if let Some(pid) = self.forked_pid.take() {
+            // Forked workers are children of the PHP donor, not of this process.
+            // Do not waitpid here (ECHILD even while alive). Donor reaps via SIGCHLD.
             #[cfg(unix)]
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
-                // Reap to avoid zombies (forked children have no Child handle).
-                let mut status = 0;
-                let _ = libc::waitpid(pid as i32, &mut status, libc::WNOHANG);
             }
             #[cfg(not(unix))]
             let _ = pid;
@@ -360,23 +365,16 @@ impl Worker {
         if let Some(child) = self.child.as_mut() {
             return matches!(child.try_wait(), Ok(Some(_)));
         }
-        #[cfg(unix)]
-        if let Some(pid) = self.forked_pid {
-            // waitpid distinguishes zombies from live processes (kill(pid,0) cannot).
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
-            if waited == pid as i32 {
-                self.forked_pid = None;
-                self.stream = None;
-                return true;
+        // Forked PIDs are not our children — never waitpid (ECHILD ≠ dead).
+        // Liveness is kill(pid, 0); zombies are reaped by the PHP donor.
+        if self.forked_pid.is_some() {
+            if self.is_alive() {
+                return false;
             }
-            if waited < 0 {
-                // ECHILD / gone
-                self.forked_pid = None;
-                self.stream = None;
-                return true;
-            }
-            return false;
+            self.forked_pid = None;
+            self.stream = None;
+            self.cached_rss_mb = None;
+            return true;
         }
         !self.is_alive()
     }

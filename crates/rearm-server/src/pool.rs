@@ -48,7 +48,7 @@ pub struct WorkerPool {
 /// FIFO waiter: oldest request gets the next free / scaled worker.
 struct WaitEntry {
     alive: Arc<std::sync::atomic::AtomicBool>,
-    tx: oneshot::Sender<usize>,
+    tx: oneshot::Sender<WorkerLease>,
 }
 
 /// RAII lease: always returns the worker slot to the pool unless disarmed.
@@ -154,8 +154,8 @@ impl PoolInner {
         q.retain(|e| e.alive.load(Ordering::Relaxed));
     }
 
-    /// Give `id` to the oldest live waiter, or park it in `free`.
-    fn handoff_or_park(&self, id: usize) {
+    /// Give `id` to the oldest live waiter as a lease, or park it in `free`.
+    fn handoff_or_park(self: &Arc<Self>, id: usize) {
         loop {
             let entry = {
                 let mut q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
@@ -168,23 +168,26 @@ impl PoolInner {
             if !entry.alive.load(Ordering::Relaxed) {
                 continue;
             }
-            match entry.tx.send(id) {
-                Ok(()) => {
-                    self.mark_busy(id);
+            // Lease owns the slot before send; Drop returns it if the waiter is gone.
+            self.mark_busy(id);
+            let lease = WorkerLease::new(id, Arc::clone(self));
+            match entry.tx.send(lease) {
+                Ok(()) => return,
+                Err(_lease) => {
+                    // Receiver dropped — Drop(_lease) releases and may hand off again.
                     return;
                 }
-                Err(_) => continue, // receiver dropped
             }
         }
     }
 
-    fn release(&self, id: usize) {
+    fn release(self: &Arc<Self>, id: usize) {
         self.busy.fetch_sub(1, Ordering::Relaxed);
         self.handoff_or_park(id);
     }
 
     /// Move parked workers to FIFO waiters if any.
-    fn dispatch_free_to_waiters(&self) {
+    fn dispatch_free_to_waiters(self: &Arc<Self>) {
         loop {
             let has_waiter = {
                 let q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,9 +324,12 @@ impl PoolInner {
         ready
     }
 
-    /// Acquire a free (or newly scaled) worker id — FIFO among waiters.
+    /// Acquire a free (or newly scaled) worker lease — FIFO among waiters.
     /// Returns `Ok(None)` if `cancelled` becomes true while waiting.
-    async fn acquire_id(self: &Arc<Self>, cancelled: impl Fn() -> bool) -> Result<Option<usize>> {
+    async fn acquire_lease(
+        self: &Arc<Self>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<WorkerLease>> {
         let deadline = Instant::now() + Duration::from_secs(30);
 
         // Fast path: take a parked worker only if nobody is already queued
@@ -341,7 +347,7 @@ impl PoolInner {
                 {
                     self.clear_queue_pressure();
                     self.mark_busy(id);
-                    return Ok(Some(id));
+                    return Ok(Some(WorkerLease::new(id, Arc::clone(self))));
                 }
             }
         }
@@ -375,15 +381,10 @@ impl PoolInner {
         loop {
             if cancelled() {
                 alive.store(false, Ordering::Relaxed);
-                // Handoff may have won the race after we marked dead but before
-                // the oneshot receiver was dropped — reclaim the slot.
+                // Handoff may have won the race — Drop(lease) returns the slot.
                 match rx.try_recv() {
-                    Ok(id) => {
-                        self.release(id);
-                    }
-                    Err(_) => {
-                        self.prune_dead_waiters();
-                    }
+                    Ok(lease) => drop(lease),
+                    Err(_) => self.prune_dead_waiters(),
                 }
                 return Ok(None);
             }
@@ -402,7 +403,10 @@ impl PoolInner {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 alive.store(false, Ordering::Relaxed);
-                self.prune_dead_waiters();
+                match rx.try_recv() {
+                    Ok(lease) => drop(lease),
+                    Err(_) => self.prune_dead_waiters(),
+                }
                 return Err(anyhow!("timed out waiting for a free PHP worker"));
             }
 
@@ -411,9 +415,9 @@ impl PoolInner {
                 biased;
                 got = &mut rx => {
                     match got {
-                        Ok(id) => {
+                        Ok(lease) => {
                             self.clear_queue_pressure();
-                            return Ok(Some(id));
+                            return Ok(Some(lease));
                         }
                         Err(_) => {
                             alive.store(false, Ordering::Relaxed);
@@ -639,22 +643,51 @@ impl WorkerPool {
         Ok(pool)
     }
 
+    /// True when the waiter queue is at `max_pending` (admission before body read).
+    pub fn is_admission_saturated(&self) -> bool {
+        let max = self.inner.max_pending;
+        if max == 0 {
+            return false;
+        }
+        let q = self.inner.wait_q.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter()
+            .filter(|e| e.alive.load(Ordering::Relaxed))
+            .count()
+            >= max
+    }
+
     /// Forward a request to a free worker and return its response.
     ///
     /// PHP work runs in a detached task. If the HTTP client disconnects we must
     /// NOT kill the PHP process — a cold Laravel boot is expensive. Cancelled
     /// callers drop the oneshot; in-flight work finishes and the slot returns.
-    pub async fn forward(&self, request: RequestFrame) -> Result<ResponseFrame> {
+    ///
+    /// `upload_cleanup` temp files are removed after PHP finishes (moved files are skipped).
+    pub async fn forward(
+        &self,
+        request: RequestFrame,
+        upload_cleanup: Vec<std::path::PathBuf>,
+    ) -> Result<ResponseFrame> {
         let inner = self.inner.clone();
         let (tx, rx) = oneshot::channel();
 
         tokio::spawn(async move {
+            struct UploadCleanup(Vec<std::path::PathBuf>);
+            impl Drop for UploadCleanup {
+                fn drop(&mut self) {
+                    for path in &self.0 {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+            let _uploads = UploadCleanup(upload_cleanup);
+
             if tx.is_closed() {
                 return;
             }
 
-            let id = match inner.acquire_id(|| tx.is_closed()).await {
-                Ok(Some(id)) => id,
+            let lease = match inner.acquire_lease(|| tx.is_closed()).await {
+                Ok(Some(lease)) => lease,
                 Ok(None) => return, // client gone while queued — do not burn a PHP slot
                 Err(err) => {
                     let _ = tx.send(Err(err));
@@ -662,7 +695,6 @@ impl WorkerPool {
                 }
             };
 
-            let lease = WorkerLease::new(id, inner.clone());
             if tx.is_closed() {
                 return; // Drop(lease) releases
             }
@@ -683,7 +715,7 @@ impl WorkerPool {
                     let _ = tx.send(Err(err));
                 }
             }
-            // Drop(lease) returns the slot to the pool.
+            // Drop(lease) returns the slot; Drop(_uploads) cleans temp files.
         });
 
         match rx.await {
@@ -947,14 +979,28 @@ impl PoolSet {
         })
     }
 
+    /// True when any pool already has a full waiter queue (check before body buffer).
+    pub fn is_admission_saturated(&self) -> bool {
+        self.short.is_admission_saturated()
+            || self
+                .long
+                .as_ref()
+                .is_some_and(|p| p.is_admission_saturated())
+    }
+
     /// Route by path: allowlisted → long pool; everything else → short (or single).
-    pub async fn forward(&self, path: &str, request: RequestFrame) -> Result<ResponseFrame> {
+    pub async fn forward(
+        &self,
+        path: &str,
+        request: RequestFrame,
+        upload_cleanup: Vec<std::path::PathBuf>,
+    ) -> Result<ResponseFrame> {
         if let Some(long) = &self.long {
             if path_matches_allowlist(path, &self.long_paths) {
-                return long.forward(request).await;
+                return long.forward(request, upload_cleanup).await;
             }
         }
-        self.short.forward(request).await
+        self.short.forward(request, upload_cleanup).await
     }
 
     /// Build `/__rearm/metrics` body. Set `include_workers=false` (`?workers=0`) for compact JSONL.

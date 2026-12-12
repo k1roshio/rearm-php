@@ -104,9 +104,14 @@ final class BinaryInstaller
         try {
             $this->download($url, $tmpTarGz);
             $expected = $this->resolveExpectedSha256($release, $assetName, $assets);
-            if ($expected !== null) {
-                $this->assertFileSha256($tmpTarGz, $expected);
+            if ($expected === null) {
+                throw new RuntimeException(
+                    "Release {$tag} has no SHA-256 for {$assetName}. ".
+                    'Publish checksums.txt / SHA256SUMS (or '.$assetName.'.sha256) with the release, '.
+                    'or build from source: cargo build --release -p rearm-server'
+                );
             }
+            $this->assertFileSha256($tmpTarGz, $expected);
             $this->extractBinary($tmpTarGz, $destination);
         } finally {
             @unlink($tmpTarGz);

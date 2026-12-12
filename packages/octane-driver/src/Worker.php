@@ -150,6 +150,8 @@ final class Worker
         }
 
         if ($this->isDonorProcess()) {
+            $this->installChildReaper();
+
             return;
         }
 
@@ -162,6 +164,32 @@ final class Worker
         } catch (Throwable $e) {
             fwrite(STDERR, '[rearm-worker] db warm failed: '.$e->getMessage()."\n");
         }
+    }
+
+    /**
+     * Donor is the real parent of pcntl_fork children — reap them here.
+     * Rust must not waitpid those PIDs (ECHILD even while the child is alive).
+     */
+    private function installChildReaper(): void
+    {
+        if (! function_exists('pcntl_async_signals') || ! function_exists('pcntl_signal')) {
+            return;
+        }
+
+        pcntl_async_signals(true);
+        pcntl_signal(SIGCHLD, static function (): void {
+            if (! function_exists('pcntl_waitpid')) {
+                return;
+            }
+            while (true) {
+                $status = 0;
+                $pid = @pcntl_waitpid(-1, $status, WNOHANG);
+                if ($pid === 0 || $pid === -1) {
+                    break;
+                }
+                fwrite(STDERR, "[rearm-worker] donor reaped child pid={$pid}\n");
+            }
+        });
     }
 
     private function isDonorProcess(): bool

@@ -1,4 +1,4 @@
-use crate::handler::{handle_request, AppState};
+use crate::handler::{handle_request_with_transport, AppState, TransportInfo};
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Request, Response};
@@ -176,7 +176,16 @@ where
     }
 
     let axum_req = Request::from_parts(parts, Body::from(body_bytes));
-    let response = handle_request(state, remote, axum_req).await;
+    let response = handle_request_with_transport(
+        state,
+        remote,
+        axum_req,
+        TransportInfo {
+            scheme: "https",
+            protocol: "HTTP/3",
+        },
+    )
+    .await;
     send_h3_response(&mut stream, response).await
 }
 
