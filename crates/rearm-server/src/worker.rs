@@ -91,7 +91,9 @@ impl Worker {
         {
             self.cleanup_sock().await?;
 
-            let role = if self.sock_path.file_name()
+            let role = if self
+                .sock_path
+                .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("donor-"))
             {
@@ -263,7 +265,10 @@ impl Worker {
         self.stream = None;
         match self.ensure_connected().await {
             Ok(()) => {
-                info!(worker = self.id, "reconnected to PHP worker without restart");
+                info!(
+                    worker = self.id,
+                    "reconnected to PHP worker without restart"
+                );
                 Ok(())
             }
             Err(reconnect_err) => {

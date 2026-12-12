@@ -1,16 +1,16 @@
-use crate::admission::{Admission, AdmissionReject};
+use crate::admission::{Admission, AdmissionReject, RequestGuard};
 use crate::compress::{apply_encoding_headers, maybe_compress};
 use crate::config::{CompressMode, Config};
-use crate::multipart::{self, is_multipart};
+use crate::multipart::{self, is_multipart, UploadCleanup};
 use crate::pool::PoolSet;
 use crate::static_files;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
 use rearm_protocol::RequestFrame;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::error;
 use uuid::Uuid;
@@ -39,11 +39,7 @@ impl Default for TransportInfo {
     }
 }
 
-pub async fn handle_request(
-    state: AppState,
-    remote_addr: String,
-    req: Request<Body>,
-) -> Response {
+pub async fn handle_request(state: AppState, remote_addr: String, req: Request<Body>) -> Response {
     handle_request_with_transport(state, remote_addr, req, TransportInfo::default()).await
 }
 
@@ -55,13 +51,42 @@ pub async fn handle_request_with_transport(
 ) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
+    let headers = req.headers().clone();
+
+    if let Some(early) =
+        early_admin_or_static(&state, &method, &path, &headers, query.as_deref()).await
+    {
+        return early;
+    }
+
+    match dispatch_php(state, remote_addr, req, transport).await {
+        Ok(res) => res,
+        Err(err) => map_dispatch_err(err),
+    }
+}
+
+/// HTTP/3 path: body already read under admission; continue with held guard.
+pub async fn handle_request_with_admitted_body(
+    state: AppState,
+    remote_addr: String,
+    parts: axum::http::request::Parts,
+    body: Vec<u8>,
+    req_guard: RequestGuard,
+    transport: TransportInfo,
+) -> Response {
+    let method = parts.method.clone();
+    let path = parts.uri.path().to_string();
 
     if method == Method::GET && path == "/__rearm/health" {
         return health_response();
     }
-
     if method == Method::GET && path == "/__rearm/metrics" {
-        if !metrics_authorized(&state.config.metrics_token, req.headers(), req.uri().query()) {
+        if !metrics_authorized(
+            &state.config.metrics_token,
+            &parts.headers,
+            parts.uri.query(),
+        ) {
             return (
                 StatusCode::UNAUTHORIZED,
                 [("content-type", "text/plain; charset=utf-8")],
@@ -69,36 +94,63 @@ pub async fn handle_request_with_transport(
             )
                 .into_response();
         }
-        return metrics_response(state, req.uri().query()).await;
+        return metrics_response(state, parts.uri.query()).await;
     }
-
     if let Some(static_res) =
         static_files::maybe_static_response(&state.config.public_dir(), &method, &path).await
     {
         return static_res;
     }
 
-    let _conn = match state.admission.try_acquire_connection() {
-        Ok(g) => g,
-        Err(reject) => return admission_reject_response(reject),
-    };
-
-    match dispatch_php(state, remote_addr, req, transport).await {
+    match dispatch_php_prepared(state, remote_addr, parts, body, req_guard, transport).await {
         Ok(res) => res,
-        Err(err) => {
-            let request_id = Uuid::new_v4().to_string();
-            error!(request_id = %request_id, error = %err, "request failed");
-            public_error_response(classify_dispatch_error(&err), request_id)
-        }
+        Err(err) => map_dispatch_err(err),
     }
 }
 
+async fn early_admin_or_static(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Option<Response> {
+    if *method == Method::GET && path == "/__rearm/health" {
+        return Some(health_response());
+    }
+
+    if *method == Method::GET && path == "/__rearm/metrics" {
+        if !metrics_authorized(&state.config.metrics_token, headers, query) {
+            return Some(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [("content-type", "text/plain; charset=utf-8")],
+                    "Unauthorized",
+                )
+                    .into_response(),
+            );
+        }
+        return Some(metrics_response(state.clone(), query).await);
+    }
+
+    static_files::maybe_static_response(&state.config.public_dir(), method, path).await
+}
+
+fn map_dispatch_err(err: anyhow::Error) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    error!(request_id = %request_id, error = %err, "request failed");
+    public_error_response(classify_dispatch_error(&err), request_id)
+}
+
+#[allow(dead_code)]
 fn admission_reject_response(reject: AdmissionReject) -> Response {
     let request_id = Uuid::new_v4().to_string();
     let kind = match reject {
+        AdmissionReject::TooManyBytes | AdmissionReject::TooManyDisk => {
+            PublicErrorKind::PayloadTooLarge
+        }
         AdmissionReject::ShuttingDown
         | AdmissionReject::TooManyInflight
-        | AdmissionReject::TooManyBytes
         | AdmissionReject::TooManyConnections => PublicErrorKind::ServiceUnavailable,
     };
     public_error_response(kind, request_id)
@@ -119,6 +171,7 @@ fn classify_dispatch_error(err: &anyhow::Error) -> PublicErrorKind {
         || msg.contains("length limit")
         || msg.contains("multipart payload too large")
         || msg.contains("multipart too many parts")
+        || msg.contains("content-length exceeds")
     {
         return PublicErrorKind::PayloadTooLarge;
     }
@@ -135,7 +188,9 @@ fn public_error_response(kind: PublicErrorKind, request_id: String) -> Response 
     let (status, body) = match kind {
         PublicErrorKind::BadGateway => (StatusCode::BAD_GATEWAY, "Bad Gateway"),
         PublicErrorKind::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large"),
-        PublicErrorKind::ServiceUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
+        PublicErrorKind::ServiceUnavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable")
+        }
         PublicErrorKind::GatewayTimeout => (StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
     };
     let mut res = (
@@ -149,10 +204,8 @@ fn public_error_response(kind: PublicErrorKind, request_id: String) -> Response 
             .insert(HeaderName::from_static("x-request-id"), value);
     }
     if matches!(kind, PublicErrorKind::ServiceUnavailable) {
-        res.headers_mut().insert(
-            header::RETRY_AFTER,
-            HeaderValue::from_static("1"),
-        );
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     res
 }
@@ -194,13 +247,14 @@ async fn metrics_response(state: AppState, query: Option<&str>) -> Response {
         .into_response()
 }
 
-/// When `expected` is empty, metrics stay open (local smoke). Otherwise require
-/// `Authorization: Bearer <token>` or `?token=<token>`.
 fn metrics_authorized(expected: &str, headers: &HeaderMap, query: Option<&str>) -> bool {
     if expected.is_empty() {
         return true;
     }
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         let prefix = "Bearer ";
         if let Some(token) = auth.strip_prefix(prefix) {
             if token == expected {
@@ -212,7 +266,6 @@ fn metrics_authorized(expected: &str, headers: &HeaderMap, query: Option<&str>) 
     query_value(q, "token").is_some_and(|token| token == expected)
 }
 
-/// True when query string contains `key=value` (exact pair).
 fn query_flag(query: &str, key: &str, value: &str) -> bool {
     let needle = format!("{key}={value}");
     query.split('&').any(|part| part == needle)
@@ -223,54 +276,69 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').find_map(|part| part.strip_prefix(&prefix))
 }
 
+fn map_admission_err(reject: AdmissionReject) -> anyhow::Error {
+    match reject {
+        AdmissionReject::TooManyBytes | AdmissionReject::TooManyDisk => {
+            anyhow::anyhow!("body too large")
+        }
+        _ => anyhow::anyhow!("too many pending requests (queue full)"),
+    }
+}
+
 async fn dispatch_php(
     state: AppState,
     remote_addr: String,
     req: Request<Body>,
     transport: TransportInfo,
 ) -> anyhow::Result<Response> {
-    // Reject before buffering a large body when the PHP queue is already full.
-    if state.pools.is_admission_saturated() {
+    let (parts, body) = req.into_parts();
+    let route_path = parts.uri.path().to_string();
+
+    if state.pools.is_path_admission_saturated(&route_path) {
         return Err(anyhow::anyhow!("too many pending requests (queue full)"));
     }
-
-    let (parts, body) = req.into_parts();
-    let method = parts.method.as_str().to_string();
-    let route_path = parts.uri.path().to_string();
-    let uri = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| route_path.clone());
 
     let content_length = parts
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok());
-    // Without Content-Length reserve nothing (settle after read). Do not assume max_body
-    // or a burst of GETs will exhaust the global byte budget and 413.
-    let reserve = content_length
-        .unwrap_or(0)
-        .min(state.config.max_body_bytes.max(1));
+    let max_body = state.config.max_body_bytes.max(1);
+    let multipart = is_multipart(&parts.headers);
+
+    if let Some(cl) = content_length {
+        if cl > max_body {
+            return Err(anyhow::anyhow!("content-length exceeds max body"));
+        }
+    }
+
+    // Multipart charges during parse; non-multipart pre-charges known CL.
+    let reserve = if multipart {
+        0
+    } else {
+        content_length.unwrap_or(0)
+    };
     let mut req_guard = state
         .admission
         .try_begin_request(reserve)
-        .map_err(|_| anyhow::anyhow!("too many pending requests (queue full)"))?;
+        .map_err(map_admission_err)?;
 
-    let mut headers_map = header_map_to_string_map(&parts.headers);
     let request_headers = parts.headers.clone();
-    // Never trust client-supplied X-Rearm-* — strip then set from transport.
-    headers_map.retain(|name, _| !name.to_ascii_lowercase().starts_with("x-rearm-"));
-    headers_map.insert("x-rearm-scheme".into(), transport.scheme.to_string());
-    headers_map.insert("x-rearm-protocol".into(), transport.protocol.to_string());
+    let method = parts.method.as_str().to_string();
+    let uri = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| route_path.clone());
+    let headers_map = transport_headers(&parts.headers, transport);
 
-    let (frame, upload_cleanup) = if is_multipart(&parts.headers) {
+    let (frame, uploads) = if multipart {
         let reconstructed = Request::from_parts(parts, body);
         let parsed = multipart::parse_multipart(
             reconstructed,
             &state.config.upload_dir,
             state.config.multipart_limits(),
+            &mut req_guard,
         )
         .await
         .map_err(|err| {
@@ -281,7 +349,6 @@ async fn dispatch_php(
                 err
             }
         })?;
-        let cleanup = parsed.temp_paths;
         (
             RequestFrame {
                 method,
@@ -293,16 +360,79 @@ async fn dispatch_php(
                 files: Some(parsed.files).filter(|f| !f.is_empty()),
                 control: None,
             },
-            cleanup,
+            parsed.cleanup,
         )
     } else {
-        let limit = state.config.max_body_bytes.max(1);
-        let bytes = axum::body::to_bytes(body, limit).await.map_err(|err| {
-            let msg = err.to_string().to_ascii_lowercase();
-            if msg.contains("length limit") || msg.contains("too large") {
-                anyhow::anyhow!("body too large")
+        let bytes =
+            read_body_admitted(body, max_body, content_length.is_some(), &mut req_guard).await?;
+        req_guard.release_ingress_to(bytes.len());
+        (
+            RequestFrame {
+                method,
+                uri,
+                headers: headers_map,
+                remote_addr,
+                body: bytes,
+                form: None,
+                files: None,
+                control: None,
+            },
+            UploadCleanup::new(),
+        )
+    };
+
+    forward_and_respond(
+        state,
+        route_path,
+        frame,
+        uploads,
+        req_guard,
+        request_headers,
+    )
+    .await
+}
+
+async fn dispatch_php_prepared(
+    state: AppState,
+    remote_addr: String,
+    parts: axum::http::request::Parts,
+    body: Vec<u8>,
+    mut req_guard: RequestGuard,
+    transport: TransportInfo,
+) -> anyhow::Result<Response> {
+    let route_path = parts.uri.path().to_string();
+
+    if state.pools.is_path_admission_saturated(&route_path) {
+        return Err(anyhow::anyhow!("too many pending requests (queue full)"));
+    }
+
+    let request_headers = parts.headers.clone();
+    let method = parts.method.as_str().to_string();
+    let uri = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| route_path.clone());
+    let headers_map = transport_headers(&parts.headers, transport);
+    let max_body = state.config.max_body_bytes.max(1);
+
+    let (frame, uploads) = if is_multipart(&parts.headers) {
+        // Raw H3 buffer was charged as ingress; re-parse charges form/disk instead.
+        req_guard.release_ingress_to(0);
+        let reconstructed = Request::from_parts(parts, Body::from(body));
+        let parsed = multipart::parse_multipart(
+            reconstructed,
+            &state.config.upload_dir,
+            state.config.multipart_limits(),
+            &mut req_guard,
+        )
+        .await
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("too large") || msg.contains("too many parts") {
+                anyhow::anyhow!("multipart payload too large: {msg}")
             } else {
-                anyhow::anyhow!(err)
+                err
             }
         })?;
         (
@@ -311,37 +441,61 @@ async fn dispatch_php(
                 uri,
                 headers: headers_map,
                 remote_addr,
-                body: bytes.to_vec(),
+                body: parsed.body,
+                form: Some(parsed.form).filter(|m| !m.is_empty()),
+                files: Some(parsed.files).filter(|f| !f.is_empty()),
+                control: None,
+            },
+            parsed.cleanup,
+        )
+    } else {
+        if body.len() > max_body {
+            return Err(anyhow::anyhow!("body too large"));
+        }
+        req_guard.release_ingress_to(body.len());
+        (
+            RequestFrame {
+                method,
+                uri,
+                headers: headers_map,
+                remote_addr,
+                body,
                 form: None,
                 files: None,
                 control: None,
             },
-            Vec::new(),
+            UploadCleanup::new(),
         )
     };
 
-    let actual_bytes = frame.body.len().saturating_add(
-        frame
-            .files
-            .as_ref()
-            .map(|f| f.iter().map(|e| e.size as usize).sum())
-            .unwrap_or(0),
-    );
-    req_guard
-        .settle_bytes(actual_bytes)
-        .map_err(|_| anyhow::anyhow!("too many pending requests (queue full)"))?;
+    forward_and_respond(
+        state,
+        route_path,
+        frame,
+        uploads,
+        req_guard,
+        request_headers,
+    )
+    .await
+}
 
+async fn forward_and_respond(
+    state: AppState,
+    route_path: String,
+    frame: RequestFrame,
+    uploads: UploadCleanup,
+    req_guard: RequestGuard,
+    request_headers: HeaderMap,
+) -> anyhow::Result<Response> {
+    // RequestGuard + UploadCleanup move into the PHP task (outlive HTTP cancel).
     let mut php_response = state
         .pools
-        .forward(&route_path, frame, upload_cleanup)
+        .forward(&route_path, frame, uploads, req_guard)
         .await?;
 
-    // Worker is already released. Park the HTTP client in chunked sleeps so a
-    // long wait is "sleep again" without dropping the connection.
     if let Some(total) = take_defer_ms(&mut php_response.headers, state.config.defer_max_ms) {
         park_client(total, state.config.defer_chunk_ms_effective()).await;
     }
-    drop(req_guard);
     Ok(php_response_to_http(
         state.config.compress,
         &request_headers,
@@ -349,7 +503,51 @@ async fn dispatch_php(
     ))
 }
 
-/// Hold the client connection for `total_ms`, sleeping in `chunk_ms` slices.
+fn transport_headers(headers: &HeaderMap, transport: TransportInfo) -> HashMap<String, String> {
+    let mut headers_map = header_map_to_string_map(headers);
+    headers_map.retain(|name, _| !name.to_ascii_lowercase().starts_with("x-rearm-"));
+    headers_map.insert("x-rearm-scheme".into(), transport.scheme.to_string());
+    headers_map.insert("x-rearm-protocol".into(), transport.protocol.to_string());
+    headers_map
+}
+
+/// Read body charging ingress before each chunk is copied.
+async fn read_body_admitted(
+    body: Body,
+    limit: usize,
+    precharged: bool,
+    req_guard: &mut RequestGuard,
+) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("length limit") || msg.contains("too large") {
+                anyhow::anyhow!("body too large")
+            } else {
+                anyhow::anyhow!(err)
+            }
+        })?;
+        if out.len().saturating_add(chunk.len()) > limit {
+            return Err(anyhow::anyhow!("body too large"));
+        }
+        if !precharged {
+            req_guard
+                .try_charge_ingress(chunk.len())
+                .map_err(map_admission_err)?;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    if precharged && out.len() > req_guard.ingress_reserved() {
+        let extra = out.len() - req_guard.ingress_reserved();
+        req_guard
+            .try_charge_ingress(extra)
+            .map_err(map_admission_err)?;
+    }
+    Ok(out)
+}
+
 async fn park_client(total_ms: u64, chunk_ms: u64) {
     let chunk = chunk_ms.max(1);
     let mut left = total_ms;
@@ -360,11 +558,12 @@ async fn park_client(total_ms: u64, chunk_ms: u64) {
     }
 }
 
-/// Pull `X-Rearm-Defer-Ms` (internal) out of the PHP response headers.
-/// Caps at `defer_max_ms`. Returns `None` when absent / invalid.
 fn take_defer_ms(headers: &mut HashMap<String, String>, defer_max_ms: u64) -> Option<u64> {
     const NAME: &str = "x-rearm-defer-ms";
-    let key = headers.keys().find(|k| k.eq_ignore_ascii_case(NAME))?.clone();
+    let key = headers
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(NAME))?
+        .clone();
     let raw = headers.remove(&key)?;
     let ms: u64 = raw.trim().parse().ok()?;
     if ms == 0 {
@@ -381,8 +580,6 @@ fn header_map_to_string_map(headers: &HeaderMap) -> HashMap<String, String> {
         };
         let key = name.as_str();
         if let Some(existing) = map.get_mut(key) {
-            // Cookie is the only common request header that may repeat; join
-            // with "; " so PHP still sees one Cookie header.
             if key.eq_ignore_ascii_case("cookie") {
                 existing.push_str("; ");
                 existing.push_str(v);
@@ -410,8 +607,6 @@ fn php_response_to_http(
         if lower == "transfer-encoding" || lower == "connection" {
             continue;
         }
-        // PHP packs multiple Set-Cookie lines with LF (comma is illegal because
-        // of Expires= dates). Emit one HTTP header per cookie.
         if lower == "set-cookie" {
             for line in v.split('\n').filter(|s| !s.is_empty()) {
                 if let Ok(value) = HeaderValue::from_str(line) {
@@ -431,7 +626,6 @@ fn php_response_to_http(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&body.len().to_string()).unwrap_or(HeaderValue::from_static("0")),
     );
-    // Explicit keep-alive helps wrk/HTTP clients reuse connections cleanly.
     headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
     headers.insert(
         HeaderName::from_static("keep-alive"),
@@ -449,8 +643,8 @@ fn php_response_to_http(
 pub async fn axum_entry(State(state): State<AppState>, req: Request<Body>) -> Response {
     let remote = req
         .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.to_string())
+        .get::<ConnectInfo<crate::admission::ClientAddr>>()
+        .map(|ConnectInfo(crate::admission::ClientAddr(addr))| addr.to_string())
         .unwrap_or_else(|| "0.0.0.0:0".into());
     handle_request(state, remote, req).await
 }
@@ -510,10 +704,7 @@ mod tests {
     fn gateway_error_hides_internal_details() {
         let res = public_error_response(PublicErrorKind::BadGateway, "req-123".into());
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            res.headers().get("x-request-id").unwrap(),
-            "req-123"
-        );
+        assert_eq!(res.headers().get("x-request-id").unwrap(), "req-123");
     }
 
     #[test]
@@ -549,5 +740,11 @@ mod tests {
         assert_eq!(map.get("x-rearm-scheme").unwrap(), "http");
         assert_eq!(map.get("x-rearm-protocol").unwrap(), "HTTP/1.1");
         assert_eq!(map.get("host").unwrap(), "example.test");
+    }
+
+    #[test]
+    fn admission_reject_maps_disk_to_413() {
+        let res = admission_reject_response(AdmissionReject::TooManyDisk);
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

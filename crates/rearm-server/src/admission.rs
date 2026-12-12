@@ -1,15 +1,22 @@
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Process-wide admission / memory budgets checked before buffering bodies.
+/// Peer address for ConnectInfo on admitted TCP connections.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientAddr(pub SocketAddr);
+
+/// Process-wide admission budgets checked before buffering bodies or accepting work.
 #[derive(Debug)]
 pub struct Admission {
     inflight: AtomicUsize,
-    inflight_bytes: AtomicUsize,
+    ingress_bytes: AtomicUsize,
+    disk_bytes: AtomicUsize,
     connections: AtomicUsize,
     shutting_down: AtomicBool,
     pub max_inflight: usize,
-    pub max_inflight_bytes: usize,
+    pub max_ingress_bytes: usize,
+    pub max_disk_bytes: usize,
     pub max_connections: usize,
 }
 
@@ -18,18 +25,26 @@ pub enum AdmissionReject {
     ShuttingDown,
     TooManyInflight,
     TooManyBytes,
+    TooManyDisk,
     TooManyConnections,
 }
 
 impl Admission {
-    pub fn new(max_inflight: usize, max_inflight_bytes: usize, max_connections: usize) -> Arc<Self> {
+    pub fn new(
+        max_inflight: usize,
+        max_ingress_bytes: usize,
+        max_disk_bytes: usize,
+        max_connections: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inflight: AtomicUsize::new(0),
-            inflight_bytes: AtomicUsize::new(0),
+            ingress_bytes: AtomicUsize::new(0),
+            disk_bytes: AtomicUsize::new(0),
             connections: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
             max_inflight: max_inflight.max(1),
-            max_inflight_bytes: max_inflight_bytes.max(1),
+            max_ingress_bytes: max_ingress_bytes.max(1),
+            max_disk_bytes: max_disk_bytes.max(1),
             max_connections: max_connections.max(1),
         })
     }
@@ -39,14 +54,20 @@ impl Admission {
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Relaxed)
+        self.shutting_down.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub fn ingress_bytes(&self) -> usize {
+        self.ingress_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Accept-level TCP/QUIC connection slot. Linearizes against shutdown.
     pub fn try_acquire_connection(self: &Arc<Self>) -> Result<ConnectionGuard, AdmissionReject> {
-        if self.is_shutting_down() {
-            return Err(AdmissionReject::ShuttingDown);
-        }
         loop {
+            if self.is_shutting_down() {
+                return Err(AdmissionReject::ShuttingDown);
+            }
             let cur = self.connections.load(Ordering::Relaxed);
             if cur >= self.max_connections {
                 return Err(AdmissionReject::TooManyConnections);
@@ -56,6 +77,10 @@ impl Admission {
                 .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
+                if self.is_shutting_down() {
+                    self.connections.fetch_sub(1, Ordering::AcqRel);
+                    return Err(AdmissionReject::ShuttingDown);
+                }
                 return Ok(ConnectionGuard {
                     admission: Arc::clone(self),
                 });
@@ -63,15 +88,15 @@ impl Admission {
         }
     }
 
+    /// Begin a request. `reserve_ingress` is an optional Content-Length pre-charge.
     pub fn try_begin_request(
         self: &Arc<Self>,
-        reserve_bytes: usize,
+        reserve_ingress: usize,
     ) -> Result<RequestGuard, AdmissionReject> {
-        if self.is_shutting_down() {
-            return Err(AdmissionReject::ShuttingDown);
-        }
-
         loop {
+            if self.is_shutting_down() {
+                return Err(AdmissionReject::ShuttingDown);
+            }
             let cur = self.inflight.load(Ordering::Relaxed);
             if cur >= self.max_inflight {
                 return Err(AdmissionReject::TooManyInflight);
@@ -85,34 +110,22 @@ impl Admission {
             }
         }
 
-        if reserve_bytes > 0 {
-            loop {
-                let cur = self.inflight_bytes.load(Ordering::Relaxed);
-                if cur.saturating_add(reserve_bytes) > self.max_inflight_bytes {
-                    self.inflight.fetch_sub(1, Ordering::AcqRel);
-                    return Err(AdmissionReject::TooManyBytes);
-                }
-                if self
-                    .inflight_bytes
-                    .compare_exchange(
-                        cur,
-                        cur + reserve_bytes,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-                {
-                    break;
-                }
-            }
+        let mut guard = RequestGuard {
+            admission: Arc::clone(self),
+            ingress_bytes: 0,
+            disk_bytes: 0,
+        };
+
+        if reserve_ingress > 0 {
+            guard.try_charge_ingress(reserve_ingress)?;
         }
 
-        Ok(RequestGuard {
-            admission: Arc::clone(self),
-            reserved_bytes: reserve_bytes,
-        })
-    }
+        if self.is_shutting_down() {
+            return Err(AdmissionReject::ShuttingDown);
+        }
 
+        Ok(guard)
+    }
 }
 
 pub struct ConnectionGuard {
@@ -125,53 +138,96 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// Holds inflight + ingress RAM + spool disk permits for one request.
+/// Must outlive PHP work when the HTTP future may be cancelled.
 pub struct RequestGuard {
     admission: Arc<Admission>,
-    reserved_bytes: usize,
+    ingress_bytes: usize,
+    disk_bytes: usize,
 }
 
 impl RequestGuard {
-    /// Shrink or grow the byte reservation to match the actual buffered body.
-    pub fn settle_bytes(&mut self, actual: usize) -> Result<(), AdmissionReject> {
-        let reserved = self.reserved_bytes;
-        if actual == reserved {
-            return Ok(());
-        }
-        if actual < reserved {
-            let sub = reserved - actual;
-            self.admission
-                .inflight_bytes
-                .fetch_sub(sub, Ordering::AcqRel);
-            self.reserved_bytes = actual;
-            return Ok(());
-        }
+    pub fn ingress_reserved(&self) -> usize {
+        self.ingress_bytes
+    }
 
-        let add = actual - reserved;
+    /// Charge ingress RAM before copying/extending a body buffer.
+    pub fn try_charge_ingress(&mut self, n: usize) -> Result<(), AdmissionReject> {
+        if n == 0 {
+            return Ok(());
+        }
+        if self.admission.is_shutting_down() {
+            return Err(AdmissionReject::ShuttingDown);
+        }
         loop {
-            let cur = self.admission.inflight_bytes.load(Ordering::Relaxed);
-            if cur.saturating_add(add) > self.admission.max_inflight_bytes {
+            let cur = self.admission.ingress_bytes.load(Ordering::Relaxed);
+            if cur.saturating_add(n) > self.admission.max_ingress_bytes {
                 return Err(AdmissionReject::TooManyBytes);
             }
             if self
                 .admission
-                .inflight_bytes
-                .compare_exchange(cur, cur + add, Ordering::AcqRel, Ordering::Relaxed)
+                .ingress_bytes
+                .compare_exchange(cur, cur + n, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                self.reserved_bytes = actual;
+                self.ingress_bytes = self.ingress_bytes.saturating_add(n);
                 return Ok(());
             }
         }
+    }
+
+    /// Charge upload spool disk before writing a chunk to a temp file.
+    pub fn try_charge_disk(&mut self, n: usize) -> Result<(), AdmissionReject> {
+        if n == 0 {
+            return Ok(());
+        }
+        if self.admission.is_shutting_down() {
+            return Err(AdmissionReject::ShuttingDown);
+        }
+        loop {
+            let cur = self.admission.disk_bytes.load(Ordering::Relaxed);
+            if cur.saturating_add(n) > self.admission.max_disk_bytes {
+                return Err(AdmissionReject::TooManyDisk);
+            }
+            if self
+                .admission
+                .disk_bytes
+                .compare_exchange(cur, cur + n, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.disk_bytes = self.disk_bytes.saturating_add(n);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Shrink an over-reserved Content-Length ingress charge to the actual size.
+    pub fn release_ingress_to(&mut self, actual: usize) {
+        if actual >= self.ingress_bytes {
+            return;
+        }
+        let sub = self.ingress_bytes - actual;
+        self.admission
+            .ingress_bytes
+            .fetch_sub(sub, Ordering::AcqRel);
+        self.ingress_bytes = actual;
     }
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         self.admission.inflight.fetch_sub(1, Ordering::AcqRel);
-        if self.reserved_bytes > 0 {
+        if self.ingress_bytes > 0 {
             self.admission
-                .inflight_bytes
-                .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+                .ingress_bytes
+                .fetch_sub(self.ingress_bytes, Ordering::AcqRel);
+            self.ingress_bytes = 0;
+        }
+        if self.disk_bytes > 0 {
+            self.admission
+                .disk_bytes
+                .fetch_sub(self.disk_bytes, Ordering::AcqRel);
+            self.disk_bytes = 0;
         }
     }
 }
@@ -182,7 +238,7 @@ mod tests {
 
     #[test]
     fn rejects_when_inflight_full() {
-        let a = Admission::new(1, 1024, 10);
+        let a = Admission::new(1, 1024, 1024, 10);
         let _g1 = a.try_begin_request(0).unwrap();
         assert!(matches!(
             a.try_begin_request(0),
@@ -191,8 +247,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_when_bytes_full() {
-        let a = Admission::new(10, 100, 10);
+    fn rejects_when_ingress_full() {
+        let a = Admission::new(10, 100, 1024, 10);
         let _g1 = a.try_begin_request(80).unwrap();
         assert!(matches!(
             a.try_begin_request(30),
@@ -201,12 +257,62 @@ mod tests {
     }
 
     #[test]
+    fn charges_ingress_per_chunk() {
+        let a = Admission::new(10, 100, 1024, 10);
+        let mut g = a.try_begin_request(0).unwrap();
+        g.try_charge_ingress(60).unwrap();
+        assert!(matches!(
+            g.try_charge_ingress(50),
+            Err(AdmissionReject::TooManyBytes)
+        ));
+        assert_eq!(a.ingress_bytes(), 60);
+    }
+
+    #[test]
+    fn charges_disk_separately() {
+        let a = Admission::new(10, 1024, 100, 10);
+        let mut g = a.try_begin_request(0).unwrap();
+        g.try_charge_disk(80).unwrap();
+        assert!(matches!(
+            g.try_charge_disk(30),
+            Err(AdmissionReject::TooManyDisk)
+        ));
+        // Ingress still free.
+        g.try_charge_ingress(500).unwrap();
+        assert_eq!(g.ingress_reserved(), 500);
+    }
+
+    #[test]
     fn shutdown_rejects_new_work() {
-        let a = Admission::new(10, 1024, 10);
+        let a = Admission::new(10, 1024, 1024, 10);
         a.begin_shutdown();
         assert!(matches!(
             a.try_begin_request(0),
             Err(AdmissionReject::ShuttingDown)
         ));
+        assert!(matches!(
+            a.try_acquire_connection(),
+            Err(AdmissionReject::ShuttingDown)
+        ));
+    }
+
+    #[test]
+    fn connection_limit() {
+        let a = Admission::new(10, 1024, 1024, 1);
+        let _c = a.try_acquire_connection().unwrap();
+        assert!(matches!(
+            a.try_acquire_connection(),
+            Err(AdmissionReject::TooManyConnections)
+        ));
+    }
+
+    #[test]
+    fn release_ingress_to_shrinks() {
+        let a = Admission::new(10, 1000, 1024, 10);
+        let mut g = a.try_begin_request(500).unwrap();
+        assert_eq!(a.ingress_bytes(), 500);
+        g.release_ingress_to(120);
+        assert_eq!(a.ingress_bytes(), 120);
+        assert_eq!(g.ingress_reserved(), 120);
     }
 }

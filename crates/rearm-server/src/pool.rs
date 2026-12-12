@@ -68,6 +68,11 @@ impl WorkerLease {
     fn id(&self) -> usize {
         self.id.expect("WorkerLease used after drop")
     }
+
+    /// Disarm RAII release and return the worker id (for iterative handoff).
+    fn take_id(mut self) -> usize {
+        self.id.take().expect("WorkerLease used after drop")
+    }
 }
 
 impl Drop for WorkerLease {
@@ -149,11 +154,13 @@ impl PoolInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(id);
-        self.wake.notify_waiters();
+        // One free worker can satisfy at most one waiter; avoid herd wakeups.
+        self.wake.notify_one();
     }
 
     fn signal_wake(&self) {
-        self.wake.notify_waiters();
+        // Scale / pressure signals: wake one waiter or the controller loop.
+        self.wake.notify_one();
     }
 
     fn prune_dead_waiters(&self) {
@@ -162,7 +169,8 @@ impl PoolInner {
     }
 
     /// Give `id` to the oldest live waiter as a lease, or park it in `free`.
-    fn handoff_or_park(self: &Arc<Self>, id: usize) {
+    /// Cancelled receivers are handled iteratively (no Drop→release recursion).
+    fn handoff_or_park(self: &Arc<Self>, mut id: usize) {
         loop {
             let entry = {
                 let mut q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
@@ -175,14 +183,15 @@ impl PoolInner {
             if !entry.alive.load(Ordering::Relaxed) {
                 continue;
             }
-            // Lease owns the slot before send; Drop returns it if the waiter is gone.
+            // Lease owns the slot before send; cancelled waiters retry below.
             self.mark_busy(id);
             let lease = WorkerLease::new(id, Arc::clone(self));
             match entry.tx.send(lease) {
                 Ok(()) => return,
-                Err(_lease) => {
-                    // Receiver dropped — Drop(_lease) releases and may hand off again.
-                    return;
+                Err(failed) => {
+                    id = failed.take_id();
+                    self.busy.fetch_sub(1, Ordering::Relaxed);
+                    // Retry the same id with the next waiter.
                 }
             }
         }
@@ -252,10 +261,7 @@ impl PoolInner {
         }
 
         let last = self.last_scale_up.lock().unwrap_or_else(|e| e.into_inner());
-        match *last {
-            Some(t) if t.elapsed() < self.scale_up_cooldown => false,
-            _ => true,
-        }
+        !matches!(*last, Some(t) if t.elapsed() < self.scale_up_cooldown)
     }
 
     /// Reserve and start up to `want` stopped workers in parallel.
@@ -309,8 +315,7 @@ impl PoolInner {
                     }
                     Err(err) => {
                         error!(worker = id, %err, "scale_up: worker start failed");
-                        let mut started =
-                            inner.started.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut started = inner.started.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(slot) = started.get_mut(id) {
                             *slot = false;
                         }
@@ -596,9 +601,8 @@ impl WorkerPool {
             }
         }
 
-        let slots = Arc::try_unwrap(slots).map_err(|_| {
-            anyhow!("worker slots still shared after parallel boot (bug)")
-        })?;
+        let slots = Arc::try_unwrap(slots)
+            .map_err(|_| anyhow!("worker slots still shared after parallel boot (bug)"))?;
 
         info!(
             pool = sock_prefix,
@@ -653,10 +657,7 @@ impl WorkerPool {
             return false;
         }
         let q = self.inner.wait_q.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter()
-            .filter(|e| e.alive.load(Ordering::Relaxed))
-            .count()
-            >= max
+        q.iter().filter(|e| e.alive.load(Ordering::Relaxed)).count() >= max
     }
 
     /// Forward a request to a free worker and return its response.
@@ -665,25 +666,20 @@ impl WorkerPool {
     /// NOT kill the PHP process — a cold Laravel boot is expensive. Cancelled
     /// callers drop the oneshot; in-flight work finishes and the slot returns.
     ///
-    /// `upload_cleanup` temp files are removed after PHP finishes (moved files are skipped).
+    /// `uploads` and `req_guard` move into the PHP task so permits/files outlive
+    /// the HTTP future when the client disconnects.
     pub async fn forward(
         &self,
         request: RequestFrame,
-        upload_cleanup: Vec<std::path::PathBuf>,
+        uploads: crate::multipart::UploadCleanup,
+        req_guard: crate::admission::RequestGuard,
     ) -> Result<ResponseFrame> {
         let inner = self.inner.clone();
         let (tx, rx) = oneshot::channel();
 
         tokio::spawn(async move {
-            struct UploadCleanup(Vec<std::path::PathBuf>);
-            impl Drop for UploadCleanup {
-                fn drop(&mut self) {
-                    for path in &self.0 {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-            }
-            let _uploads = UploadCleanup(upload_cleanup);
+            let _uploads = uploads;
+            let _req_guard = req_guard;
 
             if tx.is_closed() {
                 return;
@@ -718,7 +714,7 @@ impl WorkerPool {
                     let _ = tx.send(Err(err));
                 }
             }
-            // Drop(lease) returns the slot; Drop(_uploads) cleans temp files.
+            // Drop(lease) returns the slot; Drop(_uploads/_req_guard) after PHP ends.
         });
 
         match rx.await {
@@ -811,9 +807,8 @@ impl WorkerPool {
     fn spawn_scale_controller(&self) {
         let inner = self.inner.clone();
         tokio::spawn(async move {
-            let tick = Duration::from_millis(
-                inner.scale_up_queue.as_millis().clamp(25, 100) as u64,
-            );
+            let tick =
+                Duration::from_millis(inner.scale_up_queue.as_millis().clamp(25, 100) as u64);
             loop {
                 // Wake on queue pressure changes; coarse tick covers scale_up_queue delay.
                 tokio::select! {
@@ -977,7 +972,10 @@ impl PoolSet {
         let paths = config.long_paths_list();
         if paths.is_empty() {
             let short = WorkerPool::start(config, donor.clone()).await?;
-            info!(fork_scale = donor.is_some(), "pool mode: single (REARM_LONG_PATHS empty)");
+            info!(
+                fork_scale = donor.is_some(),
+                "pool mode: single (REARM_LONG_PATHS empty)"
+            );
             return Ok(Self {
                 short,
                 long: None,
@@ -1017,13 +1015,14 @@ impl PoolSet {
         })
     }
 
-    /// True when any pool already has a full waiter queue (check before body buffer).
-    pub fn is_admission_saturated(&self) -> bool {
+    /// True when the *target* pool for `path` has a full waiter queue.
+    pub fn is_path_admission_saturated(&self, path: &str) -> bool {
+        if let Some(long) = &self.long {
+            if path_matches_allowlist(path, &self.long_paths) {
+                return long.is_admission_saturated();
+            }
+        }
         self.short.is_admission_saturated()
-            || self
-                .long
-                .as_ref()
-                .is_some_and(|p| p.is_admission_saturated())
     }
 
     /// Route by path: allowlisted → long pool; everything else → short (or single).
@@ -1031,14 +1030,15 @@ impl PoolSet {
         &self,
         path: &str,
         request: RequestFrame,
-        upload_cleanup: Vec<std::path::PathBuf>,
+        uploads: crate::multipart::UploadCleanup,
+        req_guard: crate::admission::RequestGuard,
     ) -> Result<ResponseFrame> {
         if let Some(long) = &self.long {
             if path_matches_allowlist(path, &self.long_paths) {
-                return long.forward(request, upload_cleanup).await;
+                return long.forward(request, uploads, req_guard).await;
             }
         }
-        self.short.forward(request, upload_cleanup).await
+        self.short.forward(request, uploads, req_guard).await
     }
 
     /// Build `/__rearm/metrics` body. Set `include_workers=false` (`?workers=0`) for compact JSONL.
@@ -1187,9 +1187,7 @@ impl PoolSet {
         if !donor.is_null() {
             lines.push(format!(
                 "donor pid={} alive={} rss_mb={}",
-                donor["pid"],
-                donor["alive"],
-                donor["rss_mb"]
+                donor["pid"], donor["alive"], donor["rss_mb"]
             ));
         }
         lines.push(format!(
@@ -1221,33 +1219,6 @@ fn path_matches(path: &str, pattern: &str) -> bool {
         return path.starts_with(prefix);
     }
     path == pattern || path.starts_with(&format!("{pattern}/"))
-}
-
-#[cfg(test)]
-mod allowlist_tests {
-    use super::*;
-
-    #[test]
-    fn exact_and_prefix_and_glob() {
-        let patterns = vec![
-            "/io-slow".into(),
-            "/report*".into(),
-            "/export".into(),
-        ];
-        assert!(path_matches_allowlist("/io-slow", &patterns));
-        assert!(path_matches_allowlist("/io-slow/extra", &patterns));
-        assert!(path_matches_allowlist("/report", &patterns));
-        assert!(path_matches_allowlist("/report-csv", &patterns));
-        assert!(path_matches_allowlist("/export/x", &patterns));
-        assert!(!path_matches_allowlist("/fast", &patterns));
-        assert!(!path_matches_allowlist("/io", &patterns));
-    }
-
-    #[test]
-    fn strips_query_string() {
-        let patterns = vec!["/slow".into()];
-        assert!(path_matches_allowlist("/slow?x=1", &patterns));
-    }
 }
 
 async fn restart_worker(worker: &mut Worker, donor: &Option<DonorHandle>) -> Result<()> {
@@ -1324,4 +1295,27 @@ fn sample_cpu(pids: &[Pid]) -> (f32, usize) {
         }
     }
     (cpu, host_cpus)
+}
+
+#[cfg(test)]
+mod allowlist_tests {
+    use super::*;
+
+    #[test]
+    fn exact_and_prefix_and_glob() {
+        let patterns = vec!["/io-slow".into(), "/report*".into(), "/export".into()];
+        assert!(path_matches_allowlist("/io-slow", &patterns));
+        assert!(path_matches_allowlist("/io-slow/extra", &patterns));
+        assert!(path_matches_allowlist("/report", &patterns));
+        assert!(path_matches_allowlist("/report-csv", &patterns));
+        assert!(path_matches_allowlist("/export/x", &patterns));
+        assert!(!path_matches_allowlist("/fast", &patterns));
+        assert!(!path_matches_allowlist("/io", &patterns));
+    }
+
+    #[test]
+    fn strips_query_string() {
+        let patterns = vec!["/slow".into()];
+        assert!(path_matches_allowlist("/slow?x=1", &patterns));
+    }
 }

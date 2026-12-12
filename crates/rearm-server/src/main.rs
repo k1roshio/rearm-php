@@ -18,7 +18,7 @@ use crate::pool::PoolSet;
 use anyhow::Result;
 use clap::Parser;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -50,8 +50,11 @@ async fn main() -> Result<()> {
     let admission = Admission::new(
         config.max_inflight,
         config.max_inflight_bytes,
+        config.max_upload_disk_bytes,
         config.max_connections,
     );
+
+    let drain = Duration::from_secs(config.shutdown_drain_secs.max(1));
 
     // Fail-fast HTTP bind before PHP workers so a dead port does not leave orphans.
     let http1_listener = http1::bind(config.listen).await?;
@@ -63,20 +66,30 @@ async fn main() -> Result<()> {
         admission: admission.clone(),
     };
 
-    let http3 = http3::maybe_serve(
+    let http3 = match http3::maybe_serve(
         config.http3,
         config.http3_listen,
         config.cert.as_deref(),
         config.key.as_deref(),
         state.clone(),
+        drain,
     )
-    .await?;
+    .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            // Rollback: stop pools if H3 failed after workers started.
+            error!(error = %err, "HTTP/3 startup failed; shutting down pools");
+            pools.shutdown().await;
+            return Err(err);
+        }
+    };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let serve_state = state.clone();
     let mut http1_handle = tokio::spawn(async move {
-        if let Err(err) = http1::serve_listener_graceful(http1_listener, serve_state, shutdown_rx)
-            .await
+        if let Err(err) =
+            http1::serve_listener_graceful(http1_listener, serve_state, shutdown_rx).await
         {
             error!(error = %err, "HTTP/1.1 server exited");
         }
@@ -85,35 +98,38 @@ async fn main() -> Result<()> {
     shutdown_signal().await;
     info!("received shutdown signal");
 
-    // stop accept / admission → drain listeners → workers → force.
+    // One shared deadline for transports then workers.
+    let deadline = Instant::now() + drain;
     admission.begin_shutdown();
     let _ = shutdown_tx.send(());
     if let Some(ref h3) = http3 {
         h3.shutdown();
     }
 
-    let drain = Duration::from_secs(config.shutdown_drain_secs.max(1));
-    match tokio::time::timeout(drain, &mut http1_handle).await {
+    let h1_left = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(h1_left, &mut http1_handle).await {
         Ok(Ok(())) => info!("HTTP/1.1 drained"),
         Ok(Err(err)) => warn!(error = %err, "HTTP/1.1 task join failed"),
         Err(_) => {
-            warn!("HTTP/1.1 drain timed out after {drain:?}; aborting");
+            warn!("HTTP/1.1 drain timed out; aborting");
             http1_handle.abort();
         }
     }
 
     if let Some(mut h3) = http3 {
-        match tokio::time::timeout(drain, &mut h3.handle).await {
+        let h3_left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(h3_left.max(Duration::from_millis(1)), &mut h3.handle).await {
             Ok(Ok(())) => info!("HTTP/3 drained"),
             Ok(Err(err)) => warn!(error = %err, "HTTP/3 task join failed"),
             Err(_) => {
-                warn!("HTTP/3 drain timed out after {drain:?}; aborting");
+                warn!("HTTP/3 drain timed out; aborting");
                 h3.handle.abort();
             }
         }
     }
 
     pools.shutdown().await;
+    info!("shutdown complete");
     Ok(())
 }
 

@@ -71,9 +71,11 @@ pub fn maybe_compress(
 
     let preferred = match mode {
         CompressMode::Off => None,
-        CompressMode::Brotli if wants_br => try_br().or_else(|| wants_gzip.then(|| try_gzip()).flatten()),
+        CompressMode::Brotli if wants_br => {
+            try_br().or_else(|| wants_gzip.then(try_gzip).flatten())
+        }
         CompressMode::Brotli if wants_gzip => try_gzip(),
-        CompressMode::Gzip if wants_gzip => try_gzip().or_else(|| wants_br.then(|| try_br()).flatten()),
+        CompressMode::Gzip if wants_gzip => try_gzip().or_else(|| wants_br.then(try_br).flatten()),
         CompressMode::Gzip if wants_br => try_br(),
         _ => None,
     };
@@ -85,8 +87,10 @@ pub fn maybe_compress(
 }
 
 fn brotli_compress(input: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut params = BrotliEncoderParams::default();
-    params.quality = 4;
+    let params = BrotliEncoderParams {
+        quality: 4,
+        ..Default::default()
+    };
     let mut out = Vec::with_capacity(input.len() / 2 + 64);
     {
         let mut writer = brotli::CompressorWriter::with_params(&mut out, 4096, &params);
@@ -97,7 +101,10 @@ fn brotli_compress(input: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 fn gzip_compress(input: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::with_capacity(input.len() / 2 + 64), Compression::fast());
+    let mut encoder = GzEncoder::new(
+        Vec::with_capacity(input.len() / 2 + 64),
+        Compression::fast(),
+    );
     encoder.write_all(input)?;
     encoder.finish()
 }
@@ -158,15 +165,9 @@ mod tests {
     #[test]
     fn skips_already_encoded_or_binary_types() {
         let mut req = HeaderMap::new();
-        req.insert(
-            header::ACCEPT_ENCODING,
-            HeaderValue::from_static("br"),
-        );
+        req.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
         let mut resp = HeaderMap::new();
-        resp.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("image/png"),
-        );
+        resp.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
         let body = vec![b'x'; 4096];
         let (out, enc) = maybe_compress(CompressMode::Brotli, &req, &resp, body.clone());
         assert_eq!(out, body);
@@ -178,10 +179,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
         apply_encoding_headers(&mut headers, Some("br"));
-        assert_eq!(
-            headers.get(header::CONTENT_ENCODING).unwrap(),
-            "br"
-        );
+        assert_eq!(headers.get(header::CONTENT_ENCODING).unwrap(), "br");
         assert_eq!(headers.get(header::VARY).unwrap(), "accept-encoding");
         assert!(!headers.contains_key(header::CONTENT_LENGTH));
     }

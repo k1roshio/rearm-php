@@ -11,13 +11,10 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    let out = env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../packages/octane-driver/tests/fixtures")
-        });
+    let out = env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/octane-driver/tests/fixtures")
+    });
 
     fs::create_dir_all(&out).expect("create fixtures dir");
 

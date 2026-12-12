@@ -1,3 +1,4 @@
+use crate::admission::{AdmissionReject, RequestGuard};
 use anyhow::{bail, Context, Result};
 use axum::extract::Request;
 use axum::http::header;
@@ -29,48 +30,53 @@ impl Default for MultipartLimits {
     }
 }
 
-/// Parsed multipart payload ready for the PHP worker protocol.
+/// RAII owner of multipart temp files. Deletes on drop.
 #[derive(Debug, Default)]
+pub struct UploadCleanup {
+    paths: Vec<PathBuf>,
+}
+
+impl UploadCleanup {
+    pub fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    pub fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    #[cfg(test)]
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+}
+
+impl Drop for UploadCleanup {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Parsed multipart payload ready for the PHP worker protocol.
+#[derive(Debug)]
 pub struct ParsedMultipart {
     pub form: HashMap<String, String>,
     pub files: Vec<FileEntry>,
     /// Empty body — file bytes live on disk.
     pub body: Vec<u8>,
-    /// Temp upload paths to delete after PHP finishes (or on cancel).
-    pub temp_paths: Vec<PathBuf>,
+    /// Temp upload paths; dropped only after PHP finishes (or on failure).
+    pub cleanup: UploadCleanup,
 }
 
-/// Tracks files created during parse; deletes them on drop unless paths are taken.
-struct UploadGuard {
-    paths: Vec<PathBuf>,
-    taken: bool,
-}
-
-impl UploadGuard {
-    fn new() -> Self {
+impl Default for ParsedMultipart {
+    fn default() -> Self {
         Self {
-            paths: Vec::new(),
-            taken: false,
-        }
-    }
-
-    fn track(&mut self, path: PathBuf) {
-        self.paths.push(path);
-    }
-
-    fn take_paths(mut self) -> Vec<PathBuf> {
-        self.taken = true;
-        std::mem::take(&mut self.paths)
-    }
-}
-
-impl Drop for UploadGuard {
-    fn drop(&mut self) {
-        if self.taken {
-            return;
-        }
-        for path in &self.paths {
-            let _ = std::fs::remove_file(path);
+            form: HashMap::new(),
+            files: Vec::new(),
+            body: Vec::new(),
+            cleanup: UploadCleanup::new(),
         }
     }
 }
@@ -85,10 +91,14 @@ pub fn is_multipart(headers: &axum::http::HeaderMap) -> bool {
 }
 
 /// Stream multipart parts: text fields into `form`, file parts onto `upload_dir`.
+///
+/// Form text charges ingress RAM; file bytes charge disk. Temp files are owned by
+/// `ParsedMultipart::cleanup` and survive only while that RAII value lives.
 pub async fn parse_multipart(
     req: Request,
     upload_dir: &Path,
     limits: MultipartLimits,
+    req_guard: &mut RequestGuard,
 ) -> Result<ParsedMultipart> {
     fs::create_dir_all(upload_dir)
         .await
@@ -106,7 +116,6 @@ pub async fn parse_multipart(
     let mut multipart = multer::Multipart::new(stream, boundary);
 
     let mut parsed = ParsedMultipart::default();
-    let mut guard = UploadGuard::new();
     let mut total_bytes: u64 = 0;
     let mut parts: usize = 0;
 
@@ -125,14 +134,20 @@ pub async fn parse_multipart(
 
         if let Some(original_name) = filename {
             let dest = unique_upload_path(upload_dir, &original_name);
-            guard.track(dest.clone());
-            let size =
-                stream_field_to_file(field, &dest, limits.max_file_bytes, &mut total_bytes, limits)
-                    .await
-                    .map_err(|err| {
-                        let _ = std::fs::remove_file(&dest);
-                        err
-                    })?;
+            // Track before write so Drop cleans a half-written file.
+            parsed.cleanup.track(dest.clone());
+            let size = stream_field_to_file(
+                field,
+                &dest,
+                limits.max_file_bytes,
+                &mut total_bytes,
+                limits,
+                req_guard,
+            )
+            .await
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&dest);
+            })?;
             parsed.files.push(FileEntry {
                 field: name,
                 path: dest.to_string_lossy().into_owned(),
@@ -141,15 +156,20 @@ pub async fn parse_multipart(
                 size,
             });
         } else {
-            let text = read_field_text(field, limits.max_field_bytes, &mut total_bytes, limits)
-                .await
-                .context("read form field")?;
+            let text = read_field_text(
+                field,
+                limits.max_field_bytes,
+                &mut total_bytes,
+                limits,
+                req_guard,
+            )
+            .await
+            .context("read form field")?;
             // Last value wins for duplicate keys (same as prior HashMap behaviour).
             parsed.form.insert(name, text);
         }
     }
 
-    parsed.temp_paths = guard.take_paths();
     Ok(parsed)
 }
 
@@ -170,12 +190,26 @@ fn unique_upload_path(upload_dir: &Path, original_name: &str) -> PathBuf {
     upload_dir.join(format!("{}-{}", Uuid::new_v4(), safe))
 }
 
+fn map_admission(err: AdmissionReject) -> anyhow::Error {
+    match err {
+        AdmissionReject::TooManyBytes | AdmissionReject::TooManyDisk => {
+            anyhow::anyhow!("multipart payload too large")
+        }
+        AdmissionReject::TooManyInflight
+        | AdmissionReject::TooManyConnections
+        | AdmissionReject::ShuttingDown => {
+            anyhow::anyhow!("too many pending requests (queue full)")
+        }
+    }
+}
+
 async fn stream_field_to_file(
     mut field: multer::Field<'_>,
     dest: &Path,
     max_file_bytes: u64,
     total_bytes: &mut u64,
     limits: MultipartLimits,
+    req_guard: &mut RequestGuard,
 ) -> Result<u64> {
     let mut file = File::create(dest)
         .await
@@ -189,6 +223,9 @@ async fn stream_field_to_file(
         if size > max_file_bytes || *total_bytes > limits.max_total_bytes {
             bail!("multipart payload too large");
         }
+        req_guard
+            .try_charge_disk(chunk.len())
+            .map_err(map_admission)?;
         file.write_all(&chunk).await?;
     }
     file.flush().await?;
@@ -200,6 +237,7 @@ async fn read_field_text(
     max_field_bytes: u64,
     total_bytes: &mut u64,
     limits: MultipartLimits,
+    req_guard: &mut RequestGuard,
 ) -> Result<String> {
     let mut buf = Vec::new();
     while let Some(chunk) = field.next().await {
@@ -211,6 +249,9 @@ async fn read_field_text(
         {
             bail!("multipart payload too large");
         }
+        req_guard
+            .try_charge_ingress(chunk.len())
+            .map_err(map_admission)?;
         buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -219,35 +260,49 @@ async fn read_field_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::Admission;
 
     #[test]
-    fn upload_guard_cleans_untaken_files() {
+    fn upload_cleanup_removes_files_on_drop() {
         let dir = std::env::temp_dir().join(format!("rearm-upload-guard-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("orphan.bin");
         std::fs::write(&path, b"x").unwrap();
         assert!(path.exists());
         {
-            let mut guard = UploadGuard::new();
-            guard.track(path.clone());
+            let mut cleanup = UploadCleanup::new();
+            cleanup.track(path.clone());
         }
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn upload_guard_take_paths_transfers_ownership() {
+    fn upload_cleanup_survives_across_move() {
         let dir = std::env::temp_dir().join(format!("rearm-upload-keep-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keep.bin");
         std::fs::write(&path, b"x").unwrap();
-        let paths = {
-            let mut guard = UploadGuard::new();
-            guard.track(path.clone());
-            guard.take_paths()
+        let cleanup = {
+            let mut c = UploadCleanup::new();
+            c.track(path.clone());
+            c
         };
         assert!(path.exists());
-        assert_eq!(paths, vec![path.clone()]);
+        assert_eq!(cleanup.paths(), std::slice::from_ref(&path));
+        drop(cleanup);
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_charge_rejects_before_write_budget_exceeded() {
+        let a = Admission::new(10, 1024 * 1024, 32, 10);
+        let mut g = a.try_begin_request(0).unwrap();
+        g.try_charge_disk(20).unwrap();
+        assert!(matches!(
+            g.try_charge_disk(20),
+            Err(AdmissionReject::TooManyDisk)
+        ));
     }
 }

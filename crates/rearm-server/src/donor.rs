@@ -101,8 +101,8 @@ impl DonorHandle {
             ));
         }
 
-        let parsed: ForkResponseBody = serde_json::from_slice(&response.body)
-            .context("parse donor fork JSON body")?;
+        let parsed: ForkResponseBody =
+            serde_json::from_slice(&response.body).context("parse donor fork JSON body")?;
         if !parsed.ok {
             return Err(anyhow!(
                 "donor fork failed: {}",

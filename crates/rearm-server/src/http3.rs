@@ -1,4 +1,5 @@
-use crate::handler::{handle_request_with_transport, AppState, TransportInfo};
+use crate::admission::RequestGuard;
+use crate::handler::{handle_request_with_admitted_body, AppState, TransportInfo};
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Request, Response};
@@ -11,7 +12,9 @@ use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
@@ -34,6 +37,7 @@ pub async fn maybe_serve(
     cert: Option<&Path>,
     key: Option<&Path>,
     state: AppState,
+    drain_deadline: Duration,
 ) -> Result<Option<Http3Handle>> {
     if !enabled {
         info!("HTTP/3 disabled (REARM_HTTP3=false / --http3 not set)");
@@ -56,13 +60,12 @@ pub async fn maybe_serve(
 
     let server_config =
         build_server_config(cert_path, key_path).context("build HTTP/3 TLS config")?;
-    let endpoint =
-        Endpoint::server(server_config, listen).context("bind HTTP/3 endpoint")?;
+    let endpoint = Endpoint::server(server_config, listen).context("bind HTTP/3 endpoint")?;
     info!(%listen, "HTTP/3 listening");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
-        serve_until_shutdown(endpoint, state, shutdown_rx).await;
+        serve_until_shutdown(endpoint, state, shutdown_rx, drain_deadline).await;
     });
 
     Ok(Some(Http3Handle {
@@ -75,14 +78,16 @@ async fn serve_until_shutdown(
     endpoint: Endpoint,
     state: AppState,
     mut shutdown_rx: watch::Receiver<bool>,
+    drain_deadline: Duration,
 ) {
+    let active = Arc::new(AtomicUsize::new(0));
+
     loop {
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    info!("HTTP/3 graceful shutdown started");
-                    endpoint.close(0u32.into(), b"shutdown");
+                    info!("HTTP/3 stop-accept; draining in-flight connections");
                     break;
                 }
             }
@@ -93,17 +98,50 @@ async fn serve_until_shutdown(
                 if state.admission.is_shutting_down() {
                     continue;
                 }
+                let conn_guard = match state.admission.try_acquire_connection() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        // Refuse over-limit / shutting-down QUIC handshakes.
+                        continue;
+                    }
+                };
                 let state = state.clone();
+                let active = Arc::clone(&active);
+                let mut drain_rx = shutdown_rx.clone();
+                active.fetch_add(1, Ordering::AcqRel);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_connection(incoming, state).await {
+                    let _conn_guard = conn_guard;
+                    if let Err(err) = handle_connection(incoming, state, &mut drain_rx).await {
                         error!(error = %err, "HTTP/3 connection error");
                     }
+                    active.fetch_sub(1, Ordering::AcqRel);
                 });
             }
         }
     }
-    endpoint.wait_idle().await;
-    info!("HTTP/3 endpoint idle");
+
+    // Wait for accepted connections to finish requests (GOAWAY per connection).
+    let deadline = Instant::now() + drain_deadline;
+    while active.load(Ordering::Acquire) > 0 {
+        if Instant::now() >= deadline {
+            warn!(
+                remaining = active.load(Ordering::Relaxed),
+                "HTTP/3 drain deadline reached; closing endpoint"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    endpoint.close(0u32.into(), b"shutdown");
+    let idle_wait = deadline.saturating_duration_since(Instant::now());
+    if idle_wait.is_zero() {
+        // Already past deadline — brief wait then return.
+        let _ = tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
+    } else {
+        let _ = tokio::time::timeout(idle_wait, endpoint.wait_idle()).await;
+    }
+    info!("HTTP/3 endpoint closed");
 }
 
 fn build_server_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig> {
@@ -157,7 +195,11 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
     anyhow::bail!("no private key found in {}", path.display())
 }
 
-async fn handle_connection(incoming: quinn::Incoming, state: AppState) -> Result<()> {
+async fn handle_connection(
+    incoming: quinn::Incoming,
+    state: AppState,
+    drain_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
     let conn = incoming.await.context("accept quic connection")?;
     let remote = conn.remote_address().to_string();
 
@@ -165,28 +207,57 @@ async fn handle_connection(incoming: quinn::Incoming, state: AppState) -> Result
         .await
         .context("h3 handshake")?;
 
+    let mut goaway_sent = false;
+    let mut tasks = tokio::task::JoinSet::new();
+
     loop {
-        match h3_conn.accept().await {
-            Ok(Some(resolver)) => {
-                let (req, stream) = resolver
-                    .resolve_request()
-                    .await
-                    .context("resolve h3 request")?;
-                let state = state.clone();
-                let remote = remote.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = handle_h3_request(state, remote, req, stream).await {
-                        error!(error = %err, "HTTP/3 request error");
-                    }
-                });
+        if !goaway_sent && *drain_rx.borrow() {
+            // Refuse new streams; let accepted requests finish.
+            if let Err(err) = h3_conn.shutdown(0).await {
+                warn!(error = %err, "HTTP/3 GOAWAY failed");
+            } else {
+                info!(remote = %remote, "HTTP/3 GOAWAY sent");
             }
-            Ok(None) => break,
-            Err(err) => {
-                warn!(error = %err, "HTTP/3 accept ended");
-                break;
+            goaway_sent = true;
+        }
+
+        tokio::select! {
+            biased;
+            _ = drain_rx.changed(), if !goaway_sent => {
+                continue; // loop re-checks and sends GOAWAY
+            }
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                let _ = joined;
+            }
+            accepted = h3_conn.accept() => {
+                match accepted {
+                    Ok(Some(resolver)) => {
+                        let (req, stream) = resolver
+                            .resolve_request()
+                            .await
+                            .context("resolve h3 request")?;
+                        let state = state.clone();
+                        let remote = remote.clone();
+                        tasks.spawn(async move {
+                            if let Err(err) = handle_h3_request(state, remote, req, stream).await {
+                                error!(error = %err, "HTTP/3 request error");
+                            }
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        if goaway_sent {
+                            break;
+                        }
+                        warn!(error = %err, "HTTP/3 accept ended");
+                        break;
+                    }
+                }
             }
         }
     }
+
+    while tasks.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -201,10 +272,15 @@ where
 {
     let (parts, _) = req.into_parts();
     let max_body = state.config.max_body_bytes.max(1);
-    let mut body_bytes = Vec::new();
-    while let Some(mut chunk) = stream.recv_data().await.context("recv h3 body")? {
-        let bytes = chunk.copy_to_bytes(chunk.remaining());
-        if body_bytes.len().saturating_add(bytes.len()) > max_body {
+
+    let content_length = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+
+    if let Some(cl) = content_length {
+        if cl > max_body {
             let response = Response::builder()
                 .status(axum::http::StatusCode::PAYLOAD_TOO_LARGE)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -212,14 +288,58 @@ where
                 .context("build 413 response")?;
             return send_h3_response(&mut stream, response).await;
         }
-        body_bytes.extend_from_slice(&bytes);
     }
 
-    let axum_req = Request::from_parts(parts, Body::from(body_bytes));
-    let response = handle_request_with_transport(
+    let reserve = content_length.unwrap_or(0);
+    let mut req_guard = match state.admission.try_begin_request(reserve) {
+        Ok(g) => g,
+        Err(_) => {
+            let response = Response::builder()
+                .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::RETRY_AFTER, "1")
+                .body(Body::from("Service Unavailable"))
+                .context("build 503 response")?;
+            return send_h3_response(&mut stream, response).await;
+        }
+    };
+
+    let body_bytes = match read_h3_body_admitted(
+        &mut stream,
+        max_body,
+        content_length.is_some(),
+        &mut req_guard,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(BodyReadError::TooLarge) => {
+            let response = Response::builder()
+                .status(axum::http::StatusCode::PAYLOAD_TOO_LARGE)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Body::from("Payload Too Large"))
+                .context("build 413 response")?;
+            return send_h3_response(&mut stream, response).await;
+        }
+        Err(BodyReadError::Overloaded) => {
+            let response = Response::builder()
+                .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::RETRY_AFTER, "1")
+                .body(Body::from("Service Unavailable"))
+                .context("build 503 response")?;
+            return send_h3_response(&mut stream, response).await;
+        }
+        Err(BodyReadError::Other(err)) => return Err(err),
+    };
+    req_guard.release_ingress_to(body_bytes.len());
+
+    let response = handle_request_with_admitted_body(
         state,
         remote,
-        axum_req,
+        parts,
+        body_bytes,
+        req_guard,
         TransportInfo {
             scheme: "https",
             protocol: "HTTP/3",
@@ -227,6 +347,48 @@ where
     )
     .await;
     send_h3_response(&mut stream, response).await
+}
+
+enum BodyReadError {
+    TooLarge,
+    Overloaded,
+    Other(anyhow::Error),
+}
+
+async fn read_h3_body_admitted<T>(
+    stream: &mut h3::server::RequestStream<T, Bytes>,
+    max_body: usize,
+    precharged: bool,
+    req_guard: &mut RequestGuard,
+) -> Result<Vec<u8>, BodyReadError>
+where
+    T: h3::quic::RecvStream + h3::quic::SendStream<Bytes>,
+{
+    let mut body_bytes = Vec::new();
+    loop {
+        let chunk = stream
+            .recv_data()
+            .await
+            .map_err(|err| BodyReadError::Other(err.into()))?;
+        let Some(mut chunk) = chunk else {
+            break;
+        };
+        let bytes = chunk.copy_to_bytes(chunk.remaining());
+        if body_bytes.len().saturating_add(bytes.len()) > max_body {
+            return Err(BodyReadError::TooLarge);
+        }
+        if !precharged && req_guard.try_charge_ingress(bytes.len()).is_err() {
+            return Err(BodyReadError::Overloaded);
+        }
+        body_bytes.extend_from_slice(&bytes);
+    }
+    if precharged && body_bytes.len() > req_guard.ingress_reserved() {
+        let extra = body_bytes.len() - req_guard.ingress_reserved();
+        if req_guard.try_charge_ingress(extra).is_err() {
+            return Err(BodyReadError::Overloaded);
+        }
+    }
+    Ok(body_bytes)
 }
 
 async fn send_h3_response<T>(

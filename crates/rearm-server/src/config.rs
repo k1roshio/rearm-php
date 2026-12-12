@@ -169,15 +169,19 @@ pub struct Config {
     #[arg(long, env = "REARM_MAX_INFLIGHT", default_value_t = 2048)]
     pub max_inflight: usize,
 
-    /// Max bytes reserved/held for in-flight request bodies across the process.
+    /// Max ingress RAM bytes held for in-flight request bodies across the process.
     #[arg(long, env = "REARM_MAX_INFLIGHT_BYTES", default_value_t = 256 * 1024 * 1024)]
     pub max_inflight_bytes: usize,
 
-    /// Max concurrent accepted connections / request slots at the edge.
+    /// Max bytes of multipart upload spool on disk across the process.
+    #[arg(long, env = "REARM_MAX_UPLOAD_DISK_BYTES", default_value_t = 512 * 1024 * 1024)]
+    pub max_upload_disk_bytes: usize,
+
+    /// Max concurrent accepted TCP/QUIC connections at the edge.
     #[arg(long, env = "REARM_MAX_CONNECTIONS", default_value_t = 4096)]
     pub max_connections: usize,
 
-    /// Graceful shutdown drain deadline (seconds) for HTTP listeners.
+    /// Shared graceful shutdown drain deadline (seconds) for HTTP listeners + pools.
     #[arg(long, env = "REARM_SHUTDOWN_DRAIN_SECS", default_value_t = 5)]
     pub shutdown_drain_secs: u64,
 }
@@ -272,7 +276,10 @@ mod tests {
             "/tmp/worker.php",
         ])
         .unwrap();
-        assert_eq!(cfg.long_paths_list(), vec!["/a".to_string(), "/b*".to_string()]);
+        assert_eq!(
+            cfg.long_paths_list(),
+            vec!["/a".to_string(), "/b*".to_string()]
+        );
         assert!(cfg.long_pool_enabled());
     }
 

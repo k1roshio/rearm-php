@@ -53,10 +53,7 @@ mod tests {
         assert_eq!(decoded.uri, "/api/upload?x=1");
         assert_eq!(decoded.remote_addr, "127.0.0.1:54321");
         assert_eq!(decoded.body, b"{\"ok\":true}");
-        assert_eq!(
-            decoded.form.as_ref().unwrap().get("name").unwrap(),
-            "rearm"
-        );
+        assert_eq!(decoded.form.as_ref().unwrap().get("name").unwrap(), "rearm");
         let f = &decoded.files.as_ref().unwrap()[0];
         assert_eq!(f.field, "avatar");
         assert_eq!(f.size, 1234);
@@ -79,10 +76,7 @@ mod tests {
         let decoded: ResponseFrame = decode_frame(payload).expect("decode");
         assert_eq!(decoded.status, 200);
         assert_eq!(decoded.body, b"hello");
-        assert_eq!(
-            decoded.headers.get("content-type").unwrap(),
-            "text/plain"
-        );
+        assert_eq!(decoded.headers.get("content-type").unwrap(), "text/plain");
     }
 
     #[test]
