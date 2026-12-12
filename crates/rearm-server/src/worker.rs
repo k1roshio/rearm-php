@@ -461,12 +461,22 @@ impl Worker {
         if rt.op != expected_op {
             return Ok(crate::donor::ApplyResult::StaleGeneration);
         }
-        // Donor already proved reap: bare forked_pid without registry is stale bookkeeping.
+        // NeverCreated may clear with no local process. AbortedReaped without
+        // registration/Child cannot invent terminal success (orphan may still live).
         if self.registration.is_none() && self.child.is_none() {
-            self.forked_pid = None;
-            self.clear_failed_attach();
-            self.last_applied_fork = Some((rt.op, rt.generation));
-            return Ok(crate::donor::ApplyResult::Applied);
+            if matches!(
+                rt.outcome,
+                crate::donor::ForkOutcome::NeverCreated
+            ) {
+                self.forked_pid = None;
+                self.clear_failed_attach();
+                self.last_applied_fork = Some((rt.op, rt.generation));
+                return Ok(crate::donor::ApplyResult::Applied);
+            }
+            // AbortedReaped / other: no proven local identity — quarantine, retry.
+            self.quarantined = true;
+            self.fork_resolving = false;
+            return Ok(crate::donor::ApplyResult::Retry);
         }
         if let Err(err) = self.force_kill_and_reap().await {
             // Keep remote_terminal + fork_op for retry; quarantine visibly.

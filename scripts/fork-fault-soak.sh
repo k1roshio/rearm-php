@@ -259,7 +259,8 @@ if [[ "${DELTA_FB}" -ne 0 ]]; then
   fail_keep "warm healthy delta_fallbacks=${DELTA_FB} (need 0)"
 fi
 echo "ok: warm delta fork_ops=${DELTA_OPS} fallbacks=${DELTA_FB}"
-PRE_KILL_FORK_OPS="${WARM_FORK_OPS}"
+# PRE_KILL baseline taken immediately before SIGKILL injection (not before cancel/load).
+PRE_KILL_FORK_OPS=0
 
 echo "==> fault: cancelled / truncated clients (partial reads)"
 for i in $(seq 1 40); do
@@ -291,6 +292,11 @@ for _ in $(seq 1 "${SOAK_CONC}"); do
   LOAD_PIDS+=($!)
 done
 sleep 2
+fetch_metrics
+PRE_KILL_FORK_OPS="$(metric_num fork_ops)"
+echo "ok: pre-kill baseline fork_ops=${PRE_KILL_FORK_OPS}"
+# Snapshot PHP worker PIDs before kill for orphan tracking after parent exit.
+ORPHAN_WATCH=()
 # Donors are direct children of rearm-server with REARM_WORKER_ROLE=donor.
 # Warm-fork workers are children of the donor (still show donor in /proc/environ —
 # putenv does not rewrite it). Cold workers are direct children with role=worker.
@@ -303,11 +309,14 @@ for kid in "${direct_kids[@]+"${direct_kids[@]}"}"; do
   if [[ "${role}" == "donor" ]]; then
     mapfile -t grand < <(pgrep -P "${kid}" 2>/dev/null || true)
     for g in "${grand[@]+"${grand[@]}"}"; do
+      starttime="$(awk '{print $22}' "/proc/${g}/stat" 2>/dev/null || true)"
+      ORPHAN_WATCH+=("${g}:${starttime}")
       if kill -9 "${g}" 2>/dev/null; then
-        # Confirm death of that identity.
         dead=0
         for _ in $(seq 1 20); do
-          if ! kill -0 "${g}" 2>/dev/null; then dead=1; break; fi
+          if [[ ! -e "/proc/${g}" ]]; then dead=1; break; fi
+          cur="$(awk '{print $22}' "/proc/${g}/stat" 2>/dev/null || true)"
+          if [[ -n "${starttime}" && "${cur}" != "${starttime}" ]]; then dead=1; break; fi
           sleep 0.05
         done
         if [[ "${dead}" -eq 1 ]]; then
@@ -316,10 +325,14 @@ for kid in "${direct_kids[@]+"${direct_kids[@]}"}"; do
       fi
     done
   elif [[ "${role}" == "worker" ]]; then
+    starttime="$(awk '{print $22}' "/proc/${kid}/stat" 2>/dev/null || true)"
+    ORPHAN_WATCH+=("${kid}:${starttime}")
     if kill -9 "${kid}" 2>/dev/null; then
       dead=0
       for _ in $(seq 1 20); do
-        if ! kill -0 "${kid}" 2>/dev/null; then dead=1; break; fi
+        if [[ ! -e "/proc/${kid}" ]]; then dead=1; break; fi
+        cur="$(awk '{print $22}' "/proc/${kid}/stat" 2>/dev/null || true)"
+        if [[ -n "${starttime}" && "${cur}" != "${starttime}" ]]; then dead=1; break; fi
         sleep 0.05
       done
       if [[ "${dead}" -eq 1 ]]; then
@@ -422,26 +435,34 @@ DRAIN_LOAD=$!
 LOAD_PIDS+=("${DRAIN_LOAD}")
 sleep 0.3
 kill -TERM "${SERVER_PID}" 2>/dev/null || true
+# Bounded wait: do not hang forever on stuck shutdown.
 exit_code=0
-if ! wait "${SERVER_PID}"; then
-  exit_code=$?
-fi
-# Expect clean exit 0 from rearm-server; non-zero = dirty/panic.
+waited=0
+while kill -0 "${SERVER_PID}" 2>/dev/null; do
+  if [[ "${waited}" -ge 100 ]]; then
+    kill -KILL "${SERVER_PID}" 2>/dev/null || true
+    fail_keep "server did not exit within shutdown deadline"
+  fi
+  sleep 0.1
+  waited=$((waited + 1))
+done
+# Correct status capture (do not invert with `if ! wait`).
+wait "${SERVER_PID}" || exit_code=$?
 if [[ "${exit_code}" -ne 0 ]]; then
   fail_keep "server exit_code=${exit_code} (expected 0 clean shutdown)"
 fi
-# Surviving non-zombie descendants must be gone.
-surv=0
-mapfile -t kids < <(pgrep -P "${SERVER_PID}" 2>/dev/null || true)
-for k in "${kids[@]+"${kids[@]}"}"; do
-  if kill -0 "${k}" 2>/dev/null; then
-    surv=$((surv + 1))
+SERVER_PID=""
+# Orphan watch: previously recorded child identities must not still be live with same starttime.
+for id in "${ORPHAN_WATCH[@]+"${ORPHAN_WATCH[@]}"}"; do
+  pid="${id%%:*}"
+  st="${id#*:}"
+  if [[ -e "/proc/${pid}" ]]; then
+    cur="$(awk '{print $22}' "/proc/${pid}/stat" 2>/dev/null || true)"
+    if [[ -n "${st}" && "${cur}" == "${st}" ]]; then
+      fail_keep "orphan/surviving worker pid=${pid} starttime=${st} still live after server exit"
+    fi
   fi
 done
-if [[ "${surv}" -gt 0 ]]; then
-  fail_keep "server left ${surv} live descendants after exit"
-fi
-SERVER_PID=""
 kill "${DRAIN_LOAD}" 2>/dev/null || true
 wait "${DRAIN_LOAD}" 2>/dev/null || true
 LOAD_PIDS=()

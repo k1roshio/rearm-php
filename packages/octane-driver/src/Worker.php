@@ -1147,16 +1147,51 @@ final class Worker
             $staleOp = $this->pendingPidIndex[$pid] ?? null;
             $this->markDonorDegraded('fork pid still in ledger after pre-fork reconcile');
             if (is_string($staleOp)) {
-                // Fail closed: identity-lost without claiming reaped.
+                // Fail closed: identity-lost without claiming reaped for the old op.
                 $this->markIdentityLost($staleOp, $pid);
             }
             unset($this->committedChildPids[$pid]);
-            // Kill+reap ONLY as the current operation's child — do not touch otherOp proof.
+            // Register NEW child ownership under current op before kill/wait.
+            $this->pendingForks[$opId] = $pid;
+            $this->pendingPidIndex[$pid] = $opId;
+            $this->pendingIdentityPinned[$opId] = true;
+
             if (function_exists('posix_kill')) {
                 @posix_kill($pid, SIGKILL);
             }
-            $wait = $this->tryWaitPid($pid);
-            $reapedNew = ($wait === 'reaped' || $wait === 'no_child');
+            // Bounded wait for THIS op's child only — EINTR retry; never NeverCreated after successful fork.
+            $deadline = microtime(true) + 0.5;
+            $wait = 'error';
+            do {
+                $wait = $this->tryWaitPid($pid);
+                if ($wait === 'reaped') {
+                    break;
+                }
+                if ($wait === 'interrupted') {
+                    usleep(1000);
+
+                    continue;
+                }
+                if ($wait === 'alive') {
+                    usleep(2000);
+
+                    continue;
+                }
+                // no_child / error: without independent reaper contract ≠ reaped proof.
+                break;
+            } while (microtime(true) < $deadline);
+
+            $reapedNew = ($wait === 'reaped');
+            if ($reapedNew) {
+                $this->markPendingReaped($opId, $pid);
+                $this->rememberForkTombstone($opId, 'aborted_reaped', $pid, true);
+                $outcome = 'aborted_reaped';
+            } else {
+                // Keep pending ledger until Abort/STATUS can finish — no slot reuse.
+                $this->markIdentityLost($opId, $pid);
+                $this->rememberForkTombstone($opId, 'unknown', $pid, false);
+                $outcome = 'unknown';
+            }
             if (! $this->restoreSigmask($oldMask)) {
                 $this->markDonorDegraded('mask restore failed after ledger-collision fork');
             }
@@ -1169,7 +1204,7 @@ final class Worker
                     'ok' => false,
                     'error' => 'fork pid collided with donor child ledger after pre-fork reconcile',
                     'operation_id' => $opId,
-                    'outcome' => $reapedNew ? 'never_created' : 'unknown',
+                    'outcome' => $outcome,
                     'epoch' => $this->donorEpoch,
                     'pid' => $pid,
                     'reaped' => $reapedNew,
