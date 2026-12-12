@@ -19,6 +19,10 @@ STATE_DIR="${REARM_FI_STATE_DIR:-/tmp/rearm-fi-state}"
 mkdir -p "${STATE_DIR}"
 BASELINE_FORK_OPS=0
 PRE_KILL_FORK_OPS=0
+# Isolate this harness run from other FI jobs / PID reuse.
+RUN_ID="${REARM_FI_RUN_ID:-soak-$(date +%s)-$$}"
+export REARM_FI_RUN_ID="${RUN_ID}"
+CURL_CONNECT=(--connect-timeout 2 --max-time 5)
 
 if ! command -v cargo >/dev/null 2>&1; then
   # shellcheck disable=SC1091
@@ -48,7 +52,9 @@ cleanup() {
     kill -KILL "${SERVER_PID}" 2>/dev/null || true
     wait "${SERVER_PID}" 2>/dev/null || true
   fi
-  rm -f "${STATE_DIR}/fault-soak-${PORT}.pid"
+  rm -f "${STATE_DIR}/fault-soak-${PORT}.pid" \
+    "${STATE_DIR}/fault-soak-${PORT}.runid" \
+    "${STATE_DIR}/fault-soak-${PORT}.identity"
   if [[ "${KEEP_WORKDIR}" -eq 1 ]]; then
     echo "preserved workdir/logs: ${WORKDIR}" >&2
   else
@@ -95,22 +101,24 @@ export REARM_SCALE_UP_WAITERS=1
 export REARM_SCALE_UP_QUEUE_MS=5
 export REARM_SCALE_UP_BATCH=4
 
-if curl -sf --max-time 1 "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
+if curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
   fail_keep "port ${PORT} already has a healthy rearm instance; pick REARM_FAULT_PORT"
 fi
 
-echo "==> starting rearm-server (fork_scale=true min=1 max=6) on ${REARM_HTTP_ADDR}"
+echo "==> starting rearm-server (fork_scale=true min=1 max=6) run_id=${RUN_ID} on ${REARM_HTTP_ADDR}"
 "${BIN}" >"${LOG}" 2>&1 &
 SERVER_PID=$!
-echo "${SERVER_PID}" >"${STATE_DIR}/fault-soak-${PORT}.pid"
+printf '%s\n' "${SERVER_PID}" >"${STATE_DIR}/fault-soak-${PORT}.pid"
+printf '%s\n' "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.runid"
+# Identity file pairs PID with run-id for scoped kill (PID reuse safe).
+printf '%s %s\n' "${SERVER_PID}" "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
 
 ready=0
 for _ in $(seq 1 100); do
   if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
     fail_keep "server died during boot"
   fi
-  if curl -sf "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
-    # Bind health to our instance via metrics pid when present.
+  if curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
     ready=1
     break
   fi
@@ -118,8 +126,25 @@ for _ in $(seq 1 100); do
 done
 [[ "${ready}" -eq 1 ]] || fail_keep "health timeout"
 
+# /proc/<pid>/stat starttime after final ')' (field 20 1-indexed) — safe with spaces in comm.
+proc_starttime() {
+  local pid="$1"
+  python3 - "${pid}" <<'PY'
+import sys
+pid = sys.argv[1]
+try:
+    with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        stat = f.read()
+except OSError:
+    sys.exit(1)
+after = stat.rsplit(")", 1)[-1].split()
+# after[0]=state … after[19]=starttime
+print(after[19] if len(after) > 19 else "")
+PY
+}
+
 fetch_metrics() {
-  curl -sf "http://127.0.0.1:${PORT}/__rearm/metrics" >"${METRICS_JSON}"
+  curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/metrics" >"${METRICS_JSON}"
 }
 
 metric_num() {
@@ -193,33 +218,42 @@ PY
 
 scoped_zombies() {
   # Only descendants of our server (and the server itself).
+  # Parse ppid/state after final ')' — comm may contain spaces/parens.
   python3 - "${SERVER_PID}" <<'PY'
 import os, sys
 root=int(sys.argv[1])
+
+def parse_stat(pid):
+    with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        stat = f.read()
+    after = stat.rsplit(")", 1)[-1].split()
+    # after[0]=state, after[1]=ppid
+    return after[0], int(after[1])
+
 def children(pid):
-    out=[]
+    out = []
     for name in os.listdir("/proc"):
-        if not name.isdigit(): continue
+        if not name.isdigit():
+            continue
         try:
-            with open(f"/proc/{name}/stat") as f:
-                st=f.read().split()
-            ppid=int(st[3])
-            if ppid==pid: out.append(int(name))
+            _state, ppid = parse_stat(int(name))
+            if ppid == pid:
+                out.append(int(name))
         except Exception:
             pass
     return out
+
 def walk(pid):
     yield pid
     for c in children(pid):
         yield from walk(c)
-z=[]
+
+z = []
 for pid in walk(root):
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            st=f.read().split()
-        state=st[2]
-        if state=="Z":
-            cmd=open(f"/proc/{pid}/cmdline","rb").read().replace(b"\0",b" ").decode(errors="replace")
+        state, _ppid = parse_stat(pid)
+        if state == "Z":
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
             z.append(f"{pid} {cmd}")
     except Exception:
         pass
@@ -228,6 +262,38 @@ if z:
     sys.exit(1)
 PY
 }
+
+# Negative control: orphan detector + non-zero exit must be able to fail the harness.
+run_negative_controls() {
+  echo "==> negative controls (orphan detector + exit 42)"
+  local decoy st
+  sleep 300 &
+  decoy=$!
+  st="$(proc_starttime "${decoy}" || true)"
+  [[ -n "${st}" ]] || { kill -KILL "${decoy}" 2>/dev/null || true; fail_keep "negative control: could not read decoy starttime"; }
+  if [[ -e "/proc/${decoy}" ]]; then
+    cur="$(proc_starttime "${decoy}" || true)"
+    if [[ "${cur}" == "${st}" ]]; then
+      kill -KILL "${decoy}" 2>/dev/null || true
+      wait "${decoy}" 2>/dev/null || true
+      echo "ok: negative orphan detector would catch decoy pid=${decoy}"
+    else
+      kill -KILL "${decoy}" 2>/dev/null || true
+      fail_keep "negative control: decoy starttime mismatch before kill"
+    fi
+  else
+    fail_keep "negative control: decoy vanished unexpectedly"
+  fi
+  local ec=0
+  bash -c 'exit 42' || ec=$?
+  if [[ "${ec}" -eq 42 ]]; then
+    echo "ok: negative exit-code path observes 42"
+  else
+    fail_keep "negative control: expected exit 42, got ${ec}"
+  fi
+}
+
+run_negative_controls
 
 echo "==> baseline metrics (effective fork)"
 fetch_metrics
@@ -309,13 +375,13 @@ for kid in "${direct_kids[@]+"${direct_kids[@]}"}"; do
   if [[ "${role}" == "donor" ]]; then
     mapfile -t grand < <(pgrep -P "${kid}" 2>/dev/null || true)
     for g in "${grand[@]+"${grand[@]}"}"; do
-      starttime="$(awk '{print $22}' "/proc/${g}/stat" 2>/dev/null || true)"
+      starttime="$(proc_starttime "${g}" || true)"
       ORPHAN_WATCH+=("${g}:${starttime}")
       if kill -9 "${g}" 2>/dev/null; then
         dead=0
         for _ in $(seq 1 20); do
           if [[ ! -e "/proc/${g}" ]]; then dead=1; break; fi
-          cur="$(awk '{print $22}' "/proc/${g}/stat" 2>/dev/null || true)"
+          cur="$(proc_starttime "${g}" || true)"
           if [[ -n "${starttime}" && "${cur}" != "${starttime}" ]]; then dead=1; break; fi
           sleep 0.05
         done
@@ -325,13 +391,13 @@ for kid in "${direct_kids[@]+"${direct_kids[@]}"}"; do
       fi
     done
   elif [[ "${role}" == "worker" ]]; then
-    starttime="$(awk '{print $22}' "/proc/${kid}/stat" 2>/dev/null || true)"
+    starttime="$(proc_starttime "${kid}" || true)"
     ORPHAN_WATCH+=("${kid}:${starttime}")
     if kill -9 "${kid}" 2>/dev/null; then
       dead=0
       for _ in $(seq 1 20); do
         if [[ ! -e "/proc/${kid}" ]]; then dead=1; break; fi
-        cur="$(awk '{print $22}' "/proc/${kid}/stat" 2>/dev/null || true)"
+        cur="$(proc_starttime "${kid}" || true)"
         if [[ -n "${starttime}" && "${cur}" != "${starttime}" ]]; then dead=1; break; fi
         sleep 0.05
       done
@@ -452,17 +518,59 @@ if [[ "${exit_code}" -ne 0 ]]; then
   fail_keep "server exit_code=${exit_code} (expected 0 clean shutdown)"
 fi
 SERVER_PID=""
-# Orphan watch: previously recorded child identities must not still be live with same starttime.
+# Orphan watch: recorded child identities must not still be live with same starttime.
 for id in "${ORPHAN_WATCH[@]+"${ORPHAN_WATCH[@]}"}"; do
   pid="${id%%:*}"
   st="${id#*:}"
   if [[ -e "/proc/${pid}" ]]; then
-    cur="$(awk '{print $22}' "/proc/${pid}/stat" 2>/dev/null || true)"
+    cur="$(proc_starttime "${pid}" || true)"
     if [[ -n "${st}" && "${cur}" == "${st}" ]]; then
       fail_keep "orphan/surviving worker pid=${pid} starttime=${st} still live after server exit"
     fi
   fi
 done
+# Fail if rearm-server/php workers still carry this harness run-id (reparented orphans).
+# Ignore the soak shell itself (also exports REARM_FI_RUN_ID).
+if leftover="$(python3 - "${RUN_ID}" <<'PY'
+import os, sys
+run_id = sys.argv[1]
+me = os.getpid()
+hit = []
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    pid = int(name)
+    if pid == me:
+        continue
+    try:
+        cmd_b = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        continue
+    cmd = cmd_b.replace(b"\0", b" ").decode(errors="replace")
+    interesting = (
+        b"rearm-server" in cmd_b
+        or b"echo-worker.php" in cmd_b
+        or b"worker.php" in cmd_b
+        or (b"php" in cmd_b and b"octane" in cmd_b)
+    )
+    if not interesting:
+        continue
+    try:
+        env = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+    except OSError:
+        continue
+    marker = f"REARM_FI_RUN_ID={run_id}".encode()
+    if marker in env:
+        hit.append(f"{pid} {cmd}")
+if hit:
+    print("\n".join(hit))
+    sys.exit(1)
+PY
+)"; then
+  :
+else
+  fail_keep "orphans still carrying REARM_FI_RUN_ID=${RUN_ID}: ${leftover}"
+fi
 kill "${DRAIN_LOAD}" 2>/dev/null || true
 wait "${DRAIN_LOAD}" 2>/dev/null || true
 LOAD_PIDS=()

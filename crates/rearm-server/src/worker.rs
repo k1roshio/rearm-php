@@ -461,19 +461,16 @@ impl Worker {
         if rt.op != expected_op {
             return Ok(crate::donor::ApplyResult::StaleGeneration);
         }
-        // NeverCreated may clear with no local process. AbortedReaped without
-        // registration/Child cannot invent terminal success (orphan may still live).
+        // Remote proof (NeverCreated / AbortedReaped) may clear empty local slot.
+        // LocalReapRequired without pidfd/Child cannot invent terminal success.
         if self.registration.is_none() && self.child.is_none() {
-            if matches!(
-                rt.outcome,
-                crate::donor::ForkOutcome::NeverCreated
-            ) {
+            if rt.outcome.is_remote_reap_proof() {
                 self.forked_pid = None;
                 self.clear_failed_attach();
                 self.last_applied_fork = Some((rt.op, rt.generation));
                 return Ok(crate::donor::ApplyResult::Applied);
             }
-            // AbortedReaped / other: no proven local identity — quarantine, retry.
+            // LocalReapRequired / Unknown: keep quarantine until identity is proven dead.
             self.quarantined = true;
             self.fork_resolving = false;
             return Ok(crate::donor::ApplyResult::Retry);

@@ -1160,7 +1160,7 @@ final class Worker
                 @posix_kill($pid, SIGKILL);
             }
             // Bounded wait for THIS op's child only — EINTR retry; never NeverCreated after successful fork.
-            $deadline = microtime(true) + 0.5;
+            $deadline = hrtime(true) + 500_000_000; // 500ms monotonic
             $wait = 'error';
             do {
                 $wait = $this->tryWaitPid($pid);
@@ -1179,7 +1179,7 @@ final class Worker
                 }
                 // no_child / error: without independent reaper contract ≠ reaped proof.
                 break;
-            } while (microtime(true) < $deadline);
+            } while (hrtime(true) < $deadline);
 
             $reapedNew = ($wait === 'reaped');
             if ($reapedNew) {
@@ -1187,9 +1187,8 @@ final class Worker
                 $this->rememberForkTombstone($opId, 'aborted_reaped', $pid, true);
                 $outcome = 'aborted_reaped';
             } else {
-                // Keep pending ledger until Abort/STATUS can finish — no slot reuse.
-                $this->markIdentityLost($opId, $pid);
-                $this->rememberForkTombstone($opId, 'unknown', $pid, false);
+                // Non-terminal: keep pending+index+pin so Abort/STATUS can finish.
+                // Do NOT tombstone Unknown — would shadow late reap / block progression.
                 $outcome = 'unknown';
             }
             if (! $this->restoreSigmask($oldMask)) {
