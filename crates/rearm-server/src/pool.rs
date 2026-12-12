@@ -465,70 +465,78 @@ impl PoolInner {
     }
 
     /// Deliver a supervisor terminal fork proof to this pool's matching slot.
-    /// Returns true only when slot_key/gen/op tokens match and local ownership updated.
     async fn apply_abandoned_fork(
         self: &Arc<Self>,
         slot_key: &str,
         gen: u64,
         op: &str,
         outcome: crate::donor::ForkOutcome,
-    ) -> bool {
+    ) -> crate::donor::ApplyResult {
+        use crate::donor::ApplyResult;
         let expected = format!("{}:", self.name);
         let Some(id_str) = slot_key.strip_prefix(&expected) else {
-            return false;
+            return ApplyResult::StaleGeneration;
         };
         let Ok(id) = id_str.parse::<usize>() else {
-            return false;
+            return ApplyResult::StaleGeneration;
         };
         if id >= self.slots.len() {
-            return false;
+            return ApplyResult::StaleGeneration;
         }
         let mut worker = self.slots[id].lock().await;
-        if worker.start_generation != gen {
-            return false;
-        }
-        if worker.fork_op() != Some(op) {
-            return false;
-        }
-        if outcome.allows_cold_fallback() {
-            // Donor Abort already proved remote reap. Drop resolving so local kill
-            // can finish Empty; then reap any leftover registration/Child.
-            if !worker.clear_resolving_after_remote_terminal(op) {
-                return false;
+        if !outcome.allows_cold_fallback() {
+            if worker.start_generation != gen {
+                return ApplyResult::StaleGeneration;
             }
-            // After dropping resolving/quarantine, owns_process ⇒ Child/registry/forked_pid.
-            if worker.owns_process() {
-                if let Err(err) = worker.force_kill_and_reap().await {
-                    warn!(
-                        pool = %self.name,
-                        worker = id,
-                        %op,
-                        %err,
-                        "abandoned fork terminal but local kill incomplete"
-                    );
-                    worker.quarantine_failed_attach(Some(op));
-                    self.apply_worker_outcome(id, &worker);
-                    self.signal_wake();
-                    return false;
-                }
+            if worker.fork_op() != Some(op) {
+                return ApplyResult::StaleGeneration;
             }
-            worker.clear_failed_attach();
+            worker.quarantine_failed_attach(Some(op));
             self.apply_worker_outcome(id, &worker);
+            return ApplyResult::Retry;
+        }
+
+        match worker.begin_remote_terminal_cleanup(op, gen, outcome) {
+            ApplyResult::StaleGeneration => return ApplyResult::StaleGeneration,
+            ApplyResult::AlreadyApplied => {
+                self.apply_worker_outcome(id, &worker);
+                self.signal_wake();
+                return ApplyResult::AlreadyApplied;
+            }
+            ApplyResult::Applied | ApplyResult::Retry => {}
+        }
+
+        // Scheduler must not observe Empty until local cleanup finishes.
+        self.apply_worker_outcome(id, &worker);
+
+        let result = match worker.finish_remote_terminal_cleanup(op).await {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(
+                    pool = %self.name,
+                    worker = id,
+                    %op,
+                    %err,
+                    "abandoned fork terminal but local kill incomplete"
+                );
+                self.apply_worker_outcome(id, &worker);
+                self.signal_wake();
+                return ApplyResult::Retry;
+            }
+        };
+        self.apply_worker_outcome(id, &worker);
+        if result.capacity_restored() {
             self.signal_wake();
             info!(
                 pool = %self.name,
                 worker = id,
                 %op,
                 ?outcome,
+                ?result,
                 "abandoned fork proof applied; slot ownership cleared"
             );
-            true
-        } else {
-            // Unknown/Committed via abort path: keep quarantine, proof not capacity-restoring.
-            worker.quarantine_failed_attach(Some(op));
-            self.apply_worker_outcome(id, &worker);
-            false
         }
+        result
     }
 
     /// Publish Ready only when the spawn gate still allows scheduling.
@@ -1724,10 +1732,13 @@ impl PoolSet {
     }
 
     fn register_donor_applier(donor: &DonorHandle, pool: &WorkerPool) {
-        let inner = Arc::clone(&pool.inner);
+        let weak = Arc::downgrade(&pool.inner);
         donor.register_outcome_applier(Arc::new(move |slot_key, gen, op, outcome| {
-            let inner = Arc::clone(&inner);
+            let weak = weak.clone();
             Box::pin(async move {
+                let Some(inner) = weak.upgrade() else {
+                    return crate::donor::ApplyResult::StaleGeneration;
+                };
                 inner
                     .apply_abandoned_fork(&slot_key, gen, &op, outcome)
                     .await

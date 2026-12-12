@@ -58,12 +58,24 @@ pub struct Worker {
     fork_resolving: bool,
     /// Active warm-fork operation id while resolving (supervisor token).
     fork_op: Option<String>,
+    /// Remote Abort/NeverCreated proved; local kill/reap still pending.
+    /// Keeps `fork_op` + generation so cancelled local reap can retry apply.
+    remote_terminal: Option<RemoteTerminalProof>,
     /// Scheduler start incarnation for this attempt (pool:slot:generation).
     pub start_generation: u64,
     pub stream: Option<WorkerStream>,
     pub requests_handled: u64,
     /// Last RSS sample from the pool monitor (avoids `/proc` on the request path).
     pub cached_rss_mb: Option<u64>,
+}
+
+/// Durable proof that the donor reached a cold-safe terminal outcome.
+#[derive(Debug, Clone)]
+pub struct RemoteTerminalProof {
+    pub op: String,
+    pub generation: u64,
+    #[allow(dead_code)] // retained for metrics / retry diagnostics
+    pub outcome: crate::donor::ForkOutcome,
 }
 
 impl Worker {
@@ -94,6 +106,7 @@ impl Worker {
             quarantined: false,
             fork_resolving: false,
             fork_op: None,
+            remote_terminal: None,
             start_generation: 0,
             stream: None,
             requests_handled: 0,
@@ -128,6 +141,7 @@ impl Worker {
     pub fn owns_process(&self) -> bool {
         self.quarantined
             || self.fork_resolving
+            || self.remote_terminal.is_some()
             || self.registration.is_some()
             || self.child.is_some()
             || self.forked_pid.is_some()
@@ -374,23 +388,81 @@ impl Worker {
         self.forked_pid = None;
         self.fork_resolving = false;
         self.fork_op = None;
+        self.remote_terminal = None;
         if let Some(gen) = self.registration.take() {
             self.processes.clear_if_generation(self.id, gen);
         }
         self.quarantined = false;
     }
 
-    /// Supervisor handoff: drop resolving/quarantine after remote terminal proof so
-    /// [`force_kill_and_reap`] can finish local Empty without refusing unresolved fork.
-    pub fn clear_resolving_after_remote_terminal(&mut self, expected_op: &str) -> bool {
-        if self.fork_op.as_deref() != Some(expected_op) {
-            return false;
+    /// Begin LocalCleanupPending: keep op/gen proof across await cancellation.
+    /// Does **not** clear `fork_op` until [`Self::finish_remote_terminal_cleanup`].
+    pub fn begin_remote_terminal_cleanup(
+        &mut self,
+        expected_op: &str,
+        expected_gen: u64,
+        outcome: crate::donor::ForkOutcome,
+    ) -> crate::donor::ApplyResult {
+        if self.start_generation != expected_gen {
+            return crate::donor::ApplyResult::StaleGeneration;
         }
+        if let Some(rt) = &self.remote_terminal {
+            if rt.op == expected_op && rt.generation == expected_gen {
+                // Resume local cleanup after a prior cancelled attempt.
+                self.fork_resolving = false;
+                self.quarantined = false;
+                self.stream = None;
+                return crate::donor::ApplyResult::Retry;
+            }
+            return crate::donor::ApplyResult::StaleGeneration;
+        }
+        if self.fork_op.as_deref() != Some(expected_op) {
+            return crate::donor::ApplyResult::StaleGeneration;
+        }
+        self.remote_terminal = Some(RemoteTerminalProof {
+            op: expected_op.to_string(),
+            generation: expected_gen,
+            outcome,
+        });
+        // Allow force_kill_and_reap; keep fork_op for idempotent retries.
         self.fork_resolving = false;
-        self.fork_op = None;
         self.quarantined = false;
         self.stream = None;
-        true
+        crate::donor::ApplyResult::Retry
+    }
+
+    /// Complete local kill/reap after remote terminal; clears tokens only on success.
+    pub async fn finish_remote_terminal_cleanup(
+        &mut self,
+        expected_op: &str,
+    ) -> Result<crate::donor::ApplyResult> {
+        let Some(rt) = self.remote_terminal.as_ref() else {
+            if self.fork_op.is_none()
+                && !self.fork_resolving
+                && !self.quarantined
+                && self.remote_terminal.is_none()
+            {
+                return Ok(crate::donor::ApplyResult::AlreadyApplied);
+            }
+            return Ok(crate::donor::ApplyResult::StaleGeneration);
+        };
+        if rt.op != expected_op {
+            return Ok(crate::donor::ApplyResult::StaleGeneration);
+        }
+        // Donor already proved reap: bare forked_pid without registry is stale bookkeeping.
+        if self.registration.is_none() && self.child.is_none() {
+            self.forked_pid = None;
+            self.clear_failed_attach();
+            return Ok(crate::donor::ApplyResult::Applied);
+        }
+        if let Err(err) = self.force_kill_and_reap().await {
+            // Keep remote_terminal + fork_op for retry; quarantine visibly.
+            self.quarantined = true;
+            self.fork_resolving = false;
+            return Err(err);
+        }
+        self.clear_failed_attach();
+        Ok(crate::donor::ApplyResult::Applied)
     }
 
     /// Abort incomplete — keep quarantine so nothing reuses the slot blindly.

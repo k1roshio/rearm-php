@@ -20,15 +20,34 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+/// Result of delivering a terminal abandoned-fork proof to a pool/slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyResult {
+    /// Local ownership cleared; pending may be forgotten.
+    Applied,
+    /// Same op already fully applied (idempotent retry).
+    AlreadyApplied,
+    /// Slot/gen/op no longer match — keep durable proof elsewhere.
+    StaleGeneration,
+    /// Token matched but local cleanup incomplete; retry apply later.
+    Retry,
+}
+
+impl ApplyResult {
+    pub fn capacity_restored(self) -> bool {
+        matches!(self, Self::Applied | Self::AlreadyApplied)
+    }
+}
+
 /// Apply a terminal abandoned-fork proof to the owning pool/slot.
-/// Returns true when the token matched and local ownership was updated.
 pub type ForkOutcomeApplier =
-    Arc<dyn Fn(String, u64, String, ForkOutcome) -> BoxFuture<'static, bool> + Send + Sync>;
+    Arc<dyn Fn(String, u64, String, ForkOutcome) -> BoxFuture<'static, ApplyResult> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpPhase {
@@ -38,6 +57,56 @@ enum OpPhase {
     Abandoned,
     /// Reconciler claimed exclusive Abort/apply.
     Resolving,
+}
+
+/// RAII: on cancel/panic, hand Active → Abandoned without Abort-in-Drop.
+struct ForkOpGuard {
+    pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
+    wake: Arc<Notify>,
+    operation_id: String,
+    armed: bool,
+}
+
+impl ForkOpGuard {
+    fn arm(
+        pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
+        wake: Arc<Notify>,
+        operation_id: String,
+    ) -> Self {
+        Self {
+            pending,
+            wake,
+            operation_id,
+            armed: true,
+        }
+    }
+
+    /// Caller finished ownership transfer (terminal remove or explicit abandon).
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForkOpGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pending.get_mut(&self.operation_id) {
+            if p.phase == OpPhase::Active {
+                p.phase = OpPhase::Abandoned;
+                warn!(
+                    operation_id = %self.operation_id,
+                    slot = %p.slot_key,
+                    gen = p.slot_generation,
+                    "fork op abandoned via ForkOpGuard Drop"
+                );
+                drop(pending);
+                self.wake.notify_one();
+            }
+        }
+    }
 }
 
 /// Terminal / intermediate outcomes for one fork operation.
@@ -99,7 +168,7 @@ pub struct DonorHandle {
     inner: Arc<Mutex<Worker>>,
     /// True when this process successfully booted a fork-capable donor.
     effective: Arc<AtomicBool>,
-    /// Set on shutdown — stops reconciler; independent of admission `effective`.
+    /// Set on shutdown — supervisor drains then exits; independent of admission.
     shutting_down: Arc<AtomicBool>,
     fork_ops: Arc<AtomicU64>,
     fork_fallbacks: Arc<AtomicU64>,
@@ -109,6 +178,10 @@ pub struct DonorHandle {
     pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
     /// Pool/slot appliers registered after pools boot (short + long).
     appliers: Arc<StdMutex<Vec<ForkOutcomeApplier>>>,
+    /// Wakes supervisor on abandon / shutdown.
+    wake: Arc<Notify>,
+    /// Supervisor task — awaited on shutdown (not cloned into work paths).
+    reconciler: Arc<StdMutex<Option<JoinHandle<()>>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,6 +355,8 @@ impl DonorHandle {
             donor_epoch: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             appliers: Arc::new(StdMutex::new(Vec::new())),
+            wake: Arc::new(Notify::new()),
+            reconciler: Arc::new(StdMutex::new(None)),
         };
         if let Err(err) = handle.negotiate_hello().await {
             // Startup transaction: HELLO failure must not leave an orphan donor.
@@ -338,16 +413,40 @@ impl DonorHandle {
                     gen = p.slot_generation,
                     "fork op abandoned to supervisor"
                 );
+                drop(pending);
+                self.wake.notify_one();
             }
         }
     }
 
+    /// Shutdown: force-transfer every Active owner to Abandoned.
+    fn abandon_all_active(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 0usize;
+        for p in pending.values_mut() {
+            if p.phase == OpPhase::Active {
+                p.phase = OpPhase::Abandoned;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            warn!(
+                count = n,
+                "shutdown abandoned active fork ops to supervisor"
+            );
+            drop(pending);
+            self.wake.notify_waiters();
+        }
+    }
+
     /// Claim one Abandoned op for exclusive reconcile (Abandoned → Resolving).
+    /// Prefers oldest `created_at` for fairness.
     fn claim_abandoned(&self) -> Option<(String, PendingFork)> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let key = pending
             .iter()
-            .find(|(_, p)| p.phase == OpPhase::Abandoned)
+            .filter(|(_, p)| p.phase == OpPhase::Abandoned)
+            .min_by_key(|(_, p)| p.created_at)
             .map(|(k, _)| k.clone())?;
         let p = pending.get_mut(&key)?;
         p.phase = OpPhase::Resolving;
@@ -363,13 +462,22 @@ impl DonorHandle {
         }
     }
 
+    fn active_pending_count(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|p| p.phase == OpPhase::Active)
+            .count()
+    }
+
     async fn apply_terminal_to_slots(
         &self,
         slot_key: &str,
         gen: u64,
         op: &str,
         outcome: ForkOutcome,
-    ) -> bool {
+    ) -> ApplyResult {
         let appliers: Vec<ForkOutcomeApplier> = self
             .appliers
             .lock()
@@ -377,87 +485,96 @@ impl DonorHandle {
             .clone();
         if appliers.is_empty() {
             warn!(%op, %slot_key, "reconciler: no slot appliers registered");
-            return false;
+            return ApplyResult::Retry;
         }
+        let mut saw_retry = false;
         for apply in appliers {
-            if apply(slot_key.to_string(), gen, op.to_string(), outcome).await {
-                return true;
+            match apply(slot_key.to_string(), gen, op.to_string(), outcome).await {
+                ApplyResult::Applied | ApplyResult::AlreadyApplied => {
+                    return ApplyResult::Applied;
+                }
+                ApplyResult::Retry => saw_retry = true,
+                ApplyResult::StaleGeneration => {}
             }
         }
-        false
+        if saw_retry {
+            ApplyResult::Retry
+        } else {
+            ApplyResult::StaleGeneration
+        }
+    }
+
+    async fn reconcile_one(&self, op: &str, snap: &PendingFork) -> bool {
+        let out = if !snap.fork_sent {
+            ForkOutcome::NeverCreated
+        } else {
+            match self.abort_until_terminal(op).await {
+                Ok(o) => o,
+                Err(err) => {
+                    warn!(%op, %err, "reconciler abort failed");
+                    self.release_claim(op, OpPhase::Abandoned);
+                    return false;
+                }
+            }
+        };
+        if !out.allows_cold_fallback() {
+            warn!(%op, ?out, "reconciler: abandoned op not terminal");
+            self.release_claim(op, OpPhase::Abandoned);
+            return false;
+        }
+        match self
+            .apply_terminal_to_slots(&snap.slot_key, snap.slot_generation, op, out)
+            .await
+        {
+            ApplyResult::Applied | ApplyResult::AlreadyApplied => {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                pending.remove(op);
+                info!(%op, ?out, "reconciler applied terminal proof to slot");
+                let d = self.clone();
+                let op2 = op.to_string();
+                tokio::spawn(async move {
+                    let _ = d.control_op("fork-forget", &op2).await;
+                });
+                true
+            }
+            ApplyResult::Retry => {
+                warn!(%op, "reconciler: local cleanup retry");
+                self.release_claim(op, OpPhase::Abandoned);
+                false
+            }
+            ApplyResult::StaleGeneration => {
+                // No live slot accepts — drop pending only when generation moved on.
+                warn!(%op, "reconciler: stale generation; retiring pending");
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                pending.remove(op);
+                true
+            }
+        }
     }
 
     /// Background owner for **abandoned** ops only — never age-Abort of live forks.
     fn spawn_reconciler(&self) {
         let donor = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                if donor.shutting_down.load(Ordering::Relaxed) {
-                    break;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = donor.wake.notified() => {}
                 }
-                // One op per tick — avoid monopolizing the donor control mutex.
+                // Drain abandoned while shutting down, then exit.
+                let shutting = donor.shutting_down.load(Ordering::Relaxed);
                 let Some((op, snap)) = donor.claim_abandoned() else {
-                    continue;
-                };
-                // NeverSent: no remote Abort of an unsent op.
-                if !snap.fork_sent {
-                    let applied = donor
-                        .apply_terminal_to_slots(
-                            &snap.slot_key,
-                            snap.slot_generation,
-                            &op,
-                            ForkOutcome::NeverCreated,
-                        )
-                        .await;
-                    if applied {
-                        let mut pending = donor.pending.lock().unwrap_or_else(|e| e.into_inner());
-                        pending.remove(&op);
-                        info!(%op, "reconciler retired NeverSent abandoned op");
-                    } else {
-                        donor.release_claim(&op, OpPhase::Abandoned);
+                    if shutting {
+                        break;
                     }
                     continue;
-                }
-
-                let out = match donor.abort_until_terminal(&op).await {
-                    Ok(o) => o,
-                    Err(err) => {
-                        warn!(%op, %err, "reconciler abort failed");
-                        donor.release_claim(&op, OpPhase::Abandoned);
-                        continue;
-                    }
                 };
-                if !out.allows_cold_fallback() {
-                    // Keep proof; retry later. Do not delete pending.
-                    warn!(%op, ?out, "reconciler: abandoned op not terminal");
-                    donor.release_claim(&op, OpPhase::Abandoned);
-                    continue;
-                }
-                let applied = donor
-                    .apply_terminal_to_slots(&snap.slot_key, snap.slot_generation, &op, out)
-                    .await;
-                if !applied {
-                    // Slot moved on — drop pending only after durable local proof ledger
-                    // would exist; for now keep until a matching applier accepts.
-                    warn!(%op, "reconciler: terminal proof not accepted by any slot");
-                    donor.release_claim(&op, OpPhase::Abandoned);
-                    continue;
-                }
-                {
-                    let mut pending = donor.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    pending.remove(&op);
-                }
-                info!(%op, ?out, "reconciler applied terminal proof to slot");
-                let d = donor.clone();
-                let op2 = op.clone();
-                tokio::spawn(async move {
-                    let _ = d.control_op("fork-forget", &op2).await;
-                });
+                let _ = donor.reconcile_one(&op, &snap).await;
             }
         });
+        *self.reconciler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     async fn negotiate_hello(&self) -> Result<()> {
@@ -602,6 +719,19 @@ impl DonorHandle {
         applied
     }
 
+    /// finish_propagating + disarm cancel guard (ownership left Active).
+    fn finish_and_release_guard(
+        &self,
+        guard: &mut ForkOpGuard,
+        target: &mut Worker,
+        operation_id: &str,
+        outcome: ForkOutcome,
+    ) -> ForkOutcome {
+        let applied = self.finish_propagating(target, operation_id, outcome);
+        guard.disarm();
+        applied
+    }
+
     pub fn is_effective(&self) -> bool {
         self.effective.load(Ordering::Relaxed)
     }
@@ -672,6 +802,12 @@ impl DonorHandle {
                 },
             );
         }
+        // Cancel-safe: Drop hands Active→Abandoned if await is cancelled mid-flight.
+        let mut op_guard = ForkOpGuard::arm(
+            Arc::clone(&self.pending),
+            Arc::clone(&self.wake),
+            operation_id.clone(),
+        );
         // Mark local ownership so cancel/Empty paths see owns_process until resolved.
         target.mark_fork_resolving(&operation_id);
 
@@ -679,11 +815,13 @@ impl DonorHandle {
             // NeverSent: FORK frame was not transmitted — no remote Abort of unknown op.
             if let Err(finish_err) = self.finish_never_sent(target, &operation_id) {
                 self.mark_abandoned(&operation_id);
+                op_guard.disarm();
                 return Err(ForkError::new(
                     ForkOutcome::Unknown,
                     finish_err.context(err.context("cleanup_sock before fork (NeverSent)")),
                 ));
             }
+            op_guard.disarm();
             return Err(ForkError::new(
                 ForkOutcome::NeverCreated,
                 err.context("cleanup_sock before fork (NeverSent)"),
@@ -726,7 +864,12 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(ForkOutcome::Unknown);
-                    let outcome = self.finish_propagating(target, &operation_id, outcome);
+                    let outcome = self.finish_and_release_guard(
+                        &mut op_guard,
+                        target,
+                        &operation_id,
+                        outcome,
+                    );
                     return Err(ForkError::new(
                         if outcome.allows_cold_fallback() {
                             outcome
@@ -743,7 +886,12 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(ForkOutcome::Unknown);
-                    let outcome = self.finish_propagating(target, &operation_id, outcome);
+                    let outcome = self.finish_and_release_guard(
+                        &mut op_guard,
+                        target,
+                        &operation_id,
+                        outcome,
+                    );
                     return Err(ForkError::new(
                         outcome,
                         anyhow!("donor fork timed out after 10s (op={operation_id})"),
@@ -758,7 +906,8 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let outcome = self.finish_propagating(target, &operation_id, outcome);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -776,7 +925,8 @@ impl DonorHandle {
                     .abort_until_terminal(&operation_id)
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
-                let outcome = self.finish_propagating(target, &operation_id, outcome);
+                let outcome =
+                    self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
                 return Err(ForkError::new(
                     outcome,
                     anyhow!(err).context("parse donor fork JSON body"),
@@ -792,7 +942,8 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let outcome = self.finish_propagating(target, &operation_id, outcome);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 err.context("fork envelope rejected"),
@@ -822,7 +973,8 @@ impl DonorHandle {
                 Some(other) => other,
                 None => ForkOutcome::Unknown,
             };
-            let php_out = self.finish_propagating(target, &operation_id, php_out);
+            let php_out =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, php_out);
             return Err(ForkError::new(
                 if php_out.allows_cold_fallback() {
                     php_out
@@ -839,7 +991,8 @@ impl DonorHandle {
             } else {
                 ForkOutcome::Unknown
             };
-            let outcome = self.finish_propagating(target, &operation_id, outcome);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -862,7 +1015,8 @@ impl DonorHandle {
                     .await
                     .unwrap_or(ForkOutcome::Unknown)
             };
-            let outcome = self.finish_propagating(target, &operation_id, outcome);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -877,7 +1031,8 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let outcome = self.finish_propagating(target, &operation_id, outcome);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -892,7 +1047,8 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let outcome = self.finish_propagating(target, &operation_id, outcome);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!("donor fork ok but missing pid"),
@@ -905,7 +1061,8 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let outcome = self.finish_propagating(target, &operation_id, outcome);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!("donor fork missing identity_pinned=true; refusing register"),
@@ -934,7 +1091,8 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let outcome = self.finish_propagating(target, &operation_id, outcome);
+            let outcome =
+                self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 err.context("fork identity register (pidfd) failed"),
@@ -957,7 +1115,12 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(pin_out);
-                    let outcome = self.finish_propagating(target, &operation_id, outcome);
+                    let outcome = self.finish_and_release_guard(
+                        &mut op_guard,
+                        target,
+                        &operation_id,
+                        outcome,
+                    );
                     return Err(ForkError::new(
                         if outcome.allows_cold_fallback() {
                             outcome
@@ -977,7 +1140,12 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(ForkOutcome::Unknown);
-                    let outcome = self.finish_propagating(target, &operation_id, outcome);
+                    let outcome = self.finish_and_release_guard(
+                        &mut op_guard,
+                        target,
+                        &operation_id,
+                        outcome,
+                    );
                     return Err(ForkError::new(
                         outcome,
                         anyhow!("fork child exited before pin release / connect"),
@@ -989,7 +1157,8 @@ impl DonorHandle {
                     .abort_until_terminal(&operation_id)
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
-                let outcome = self.finish_propagating(target, &operation_id, outcome);
+                let outcome =
+                    self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
                 return Err(ForkError::new(outcome, err.context("fork-pin failed")));
             }
         }
@@ -999,11 +1168,13 @@ impl DonorHandle {
                 Ok(ForkOutcome::Committed) => {
                     if let Err(err) = self.finish_op_committed(target, &operation_id) {
                         self.mark_abandoned(&operation_id);
+                        op_guard.disarm();
                         return Err(ForkError::new(
                             ForkOutcome::Unknown,
                             anyhow!("stale committed finish: {err}"),
                         ));
                     }
+                    op_guard.disarm();
                     self.fork_ops.fetch_add(1, Ordering::Relaxed);
                     info!(
                         worker = target.id,
@@ -1024,7 +1195,12 @@ impl DonorHandle {
                         .await
                         .unwrap_or(prior);
                     // Propagate applied terminal outcome when token matched; else Unknown.
-                    let abort_out = self.finish_propagating(target, &operation_id, abort_out);
+                    let abort_out = self.finish_and_release_guard(
+                        &mut op_guard,
+                        target,
+                        &operation_id,
+                        abort_out,
+                    );
                     Err(ForkError::new(
                         abort_out,
                         anyhow!("fork ACK/STATUS not committed (outcome={abort_out:?})"),
@@ -1036,7 +1212,8 @@ impl DonorHandle {
                     .abort_until_terminal(&operation_id)
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
-                let outcome = self.finish_propagating(target, &operation_id, outcome);
+                let outcome =
+                    self.finish_and_release_guard(&mut op_guard, target, &operation_id, outcome);
                 Err(ForkError::new(outcome, err.context("fork connect failed")))
             }
         }
@@ -1356,58 +1533,50 @@ impl DonorHandle {
     }
 
     pub async fn shutdown(&self) -> Result<(), anyhow::Error> {
-        // Stop reconciler admission of new claims; finish in-flight claims first.
+        // Idempotent: second call finds reconciler already taken / gate closed.
+        self.effective.store(false, Ordering::Relaxed);
+        // Force-transfer live fork_into owners; do not Abort Active under their feet.
+        self.abandon_all_active();
         self.shutting_down.store(true, Ordering::Relaxed);
-        // Abort all durable pending ops before stopping donor.
-        let ops: Vec<String> = self
-            .pending
+        self.wake.notify_waiters();
+
+        // Await supervisor drain of Abandoned/Resolving.
+        let handle = self
+            .reconciler
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        let mut dirty = false;
-        for op in ops {
-            match self.abort_until_terminal(&op).await {
-                Ok(out) if out.allows_cold_fallback() => {
-                    let snap = {
-                        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                        pending.get(&op).cloned()
-                    };
-                    if let Some(p) = snap {
-                        let applied = self
-                            .apply_terminal_to_slots(&p.slot_key, p.slot_generation, &op, out)
-                            .await;
-                        if !applied {
-                            warn!(%op, "shutdown: terminal proof not accepted by slot");
-                            dirty = true;
-                            continue;
-                        }
-                    }
-                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    pending.remove(&op);
-                    let donor = self.clone();
-                    let op2 = op.clone();
-                    tokio::spawn(async move {
-                        let _ = donor.control_op("fork-forget", &op2).await;
-                    });
-                }
-                Ok(out) => {
-                    warn!(%op, ?out, "donor shutdown: pending fork not terminal");
-                    dirty = true;
-                }
-                Err(err) => {
-                    warn!(%op, %err, "donor shutdown: abort failed");
-                    dirty = true;
-                }
+            .take();
+        if let Some(handle) = handle {
+            match timeout(Duration::from_secs(10), handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!(%err, "donor reconciler join failed"),
+                Err(_) => warn!("donor reconciler join timed out"),
             }
         }
+
+        // Inline reconcile any leftovers the supervisor did not finish.
+        let mut dirty = false;
+        while let Some((op, snap)) = self.claim_abandoned() {
+            if !self.reconcile_one(&op, &snap).await {
+                dirty = true;
+                // Avoid tight spin on permanent Retry.
+                break;
+            }
+        }
+        if self.active_pending_count() > 0 || self.pending_ops() > 0 {
+            dirty = true;
+            warn!(
+                pending = self.pending_ops(),
+                active = self.active_pending_count(),
+                "donor shutdown: unresolved fork ownership remains"
+            );
+        }
+
         let mut donor = self.inner.lock().await;
         if let Err(err) = donor.shutdown().await {
             warn!(%err, "donor worker shutdown incomplete");
             dirty = true;
         }
-        self.effective.store(false, Ordering::Relaxed);
         if dirty || self.pending_ops() > 0 {
             return Err(anyhow!(
                 "donor shutdown incomplete (pending_ops={})",
@@ -1487,6 +1656,58 @@ pub async fn start_worker(target: &mut Worker, donor: &Option<DonorHandle>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_op_guard_drop_abandons_active() {
+        let pending = Arc::new(StdMutex::new(HashMap::new()));
+        let wake = Arc::new(Notify::new());
+        let op = "op-1".to_string();
+        pending.lock().unwrap().insert(
+            op.clone(),
+            PendingFork {
+                operation_id: op.clone(),
+                slot_key: "worker:0".into(),
+                slot_generation: 1,
+                sock: "/tmp/x".into(),
+                fork_sent: true,
+                child_pid: Some(42),
+                created_at: Instant::now(),
+                phase: OpPhase::Active,
+            },
+        );
+        {
+            let _guard = ForkOpGuard::arm(Arc::clone(&pending), Arc::clone(&wake), op.clone());
+            // Drop without disarm → Abandoned
+        }
+        let phase = pending.lock().unwrap().get(&op).unwrap().phase;
+        assert_eq!(phase, OpPhase::Abandoned);
+    }
+
+    #[test]
+    fn fork_op_guard_disarm_leaves_active() {
+        let pending = Arc::new(StdMutex::new(HashMap::new()));
+        let wake = Arc::new(Notify::new());
+        let op = "op-2".to_string();
+        pending.lock().unwrap().insert(
+            op.clone(),
+            PendingFork {
+                operation_id: op.clone(),
+                slot_key: "worker:0".into(),
+                slot_generation: 1,
+                sock: "/tmp/x".into(),
+                fork_sent: false,
+                child_pid: None,
+                created_at: Instant::now(),
+                phase: OpPhase::Active,
+            },
+        );
+        {
+            let mut guard = ForkOpGuard::arm(Arc::clone(&pending), Arc::clone(&wake), op.clone());
+            guard.disarm();
+        }
+        let phase = pending.lock().unwrap().get(&op).unwrap().phase;
+        assert_eq!(phase, OpPhase::Active);
+    }
 
     #[test]
     fn cold_fallback_only_for_terminal_safe_outcomes() {
