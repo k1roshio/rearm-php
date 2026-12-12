@@ -1,3 +1,4 @@
+mod admission;
 mod compress;
 mod config;
 mod donor;
@@ -10,6 +11,7 @@ mod protocol_io;
 mod static_files;
 mod worker;
 
+use crate::admission::Admission;
 use crate::config::Config;
 use crate::handler::AppState;
 use crate::pool::PoolSet;
@@ -45,16 +47,23 @@ async fn main() -> Result<()> {
         "starting rearm-server"
     );
 
+    let admission = Admission::new(
+        config.max_inflight,
+        config.max_inflight_bytes,
+        config.max_connections,
+    );
+
+    // Fail-fast HTTP bind before PHP workers so a dead port does not leave orphans.
+    let http1_listener = http1::bind(config.listen).await?;
+
     let pools = PoolSet::start(&config).await?;
     let state = AppState {
         pools: pools.clone(),
         config: Arc::new(config.clone()),
+        admission: admission.clone(),
     };
 
-    // Fail-fast: do not leave PHP workers running without an HTTP listener.
-    let http1_listener = http1::bind(config.listen).await?;
-
-    let http3_handle = http3::maybe_serve(
+    let http3 = http3::maybe_serve(
         config.http3,
         config.http3_listen,
         config.cert.as_deref(),
@@ -75,10 +84,15 @@ async fn main() -> Result<()> {
 
     shutdown_signal().await;
     info!("received shutdown signal");
-    let _ = shutdown_tx.send(());
 
-    // Drain in-flight HTTP/1 requests briefly before shutting down workers.
-    let drain = Duration::from_secs(5);
+    // stop accept / admission → drain listeners → workers → force.
+    admission.begin_shutdown();
+    let _ = shutdown_tx.send(());
+    if let Some(ref h3) = http3 {
+        h3.shutdown();
+    }
+
+    let drain = Duration::from_secs(config.shutdown_drain_secs.max(1));
     match tokio::time::timeout(drain, &mut http1_handle).await {
         Ok(Ok(())) => info!("HTTP/1.1 drained"),
         Ok(Err(err)) => warn!(error = %err, "HTTP/1.1 task join failed"),
@@ -88,10 +102,18 @@ async fn main() -> Result<()> {
         }
     }
 
-    pools.shutdown().await;
-    if let Some(handle) = http3_handle {
-        handle.abort();
+    if let Some(mut h3) = http3 {
+        match tokio::time::timeout(drain, &mut h3.handle).await {
+            Ok(Ok(())) => info!("HTTP/3 drained"),
+            Ok(Err(err)) => warn!(error = %err, "HTTP/3 task join failed"),
+            Err(_) => {
+                warn!("HTTP/3 drain timed out after {drain:?}; aborting");
+                h3.handle.abort();
+            }
+        }
     }
+
+    pools.shutdown().await;
     Ok(())
 }
 

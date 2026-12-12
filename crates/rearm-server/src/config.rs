@@ -164,6 +164,22 @@ pub struct Config {
     /// Multipart: max total bytes across all parts.
     #[arg(long, env = "REARM_MULTIPART_MAX_TOTAL_BYTES", default_value_t = 64 * 1024 * 1024)]
     pub multipart_max_total_bytes: u64,
+
+    /// Max concurrent in-flight requests (after admission, including PHP work).
+    #[arg(long, env = "REARM_MAX_INFLIGHT", default_value_t = 2048)]
+    pub max_inflight: usize,
+
+    /// Max bytes reserved/held for in-flight request bodies across the process.
+    #[arg(long, env = "REARM_MAX_INFLIGHT_BYTES", default_value_t = 256 * 1024 * 1024)]
+    pub max_inflight_bytes: usize,
+
+    /// Max concurrent accepted connections / request slots at the edge.
+    #[arg(long, env = "REARM_MAX_CONNECTIONS", default_value_t = 4096)]
+    pub max_connections: usize,
+
+    /// Graceful shutdown drain deadline (seconds) for HTTP listeners.
+    #[arg(long, env = "REARM_SHUTDOWN_DRAIN_SECS", default_value_t = 5)]
+    pub shutdown_drain_secs: u64,
 }
 
 impl Config {

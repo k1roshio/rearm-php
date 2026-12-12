@@ -31,6 +31,13 @@ final class Worker
     private bool $shouldStop = false;
 
     /**
+     * Optional non-Laravel request handler (echo-worker). Survives into forked children.
+     *
+     * @var (callable(array): array{status: int, headers: array<string, string>, body: string})|null
+     */
+    private $requestHandler = null;
+
+    /**
      * Connection bags kept alive after fork so PDO/Redis __destruct does not
      * attempt I/O on inherited sockets (that hangs the child).
      *
@@ -70,6 +77,11 @@ final class Worker
      */
     public function runWithHandler(callable $handler): int
     {
+        $this->requestHandler = $handler;
+        // Echo/donor paths skip bootApplication — still need SIGCHLD reaping.
+        if ($this->isDonorProcess()) {
+            $this->installChildReaper();
+        }
         $server = $this->listen();
 
         try {
@@ -579,11 +591,9 @@ final class Worker
                 stream_set_write_buffer($connection, 0);
 
                 try {
-                    $this->serveConnection(
-                        $connection,
-                        $server,
-                        fn (array $request): array => $this->handleLaravelRequest($request),
-                    );
+                    $handler = $this->requestHandler
+                        ?? fn (array $request): array => $this->handleLaravelRequest($request);
+                    $this->serveConnection($connection, $server, $handler);
                 } finally {
                     if (is_resource($connection)) {
                         fclose($connection);

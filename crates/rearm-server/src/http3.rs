@@ -12,7 +12,20 @@ use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
+
+/// Running HTTP/3 listener with a shutdown signal.
+pub struct Http3Handle {
+    pub handle: tokio::task::JoinHandle<()>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Http3Handle {
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
 
 /// Start an HTTP/3 listener when explicitly enabled and cert+key are present.
 pub async fn maybe_serve(
@@ -21,7 +34,7 @@ pub async fn maybe_serve(
     cert: Option<&Path>,
     key: Option<&Path>,
     state: AppState,
-) -> Result<Option<tokio::task::JoinHandle<()>>> {
+) -> Result<Option<Http3Handle>> {
     if !enabled {
         info!("HTTP/3 disabled (REARM_HTTP3=false / --http3 not set)");
         return Ok(None);
@@ -47,21 +60,50 @@ pub async fn maybe_serve(
         Endpoint::server(server_config, listen).context("bind HTTP/3 endpoint")?;
     info!(%listen, "HTTP/3 listening");
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
-        loop {
-            let Some(incoming) = endpoint.accept().await else {
-                break;
-            };
-            let state = state.clone();
-            tokio::spawn(async move {
-                if let Err(err) = handle_connection(incoming, state).await {
-                    error!(error = %err, "HTTP/3 connection error");
-                }
-            });
-        }
+        serve_until_shutdown(endpoint, state, shutdown_rx).await;
     });
 
-    Ok(Some(handle))
+    Ok(Some(Http3Handle {
+        handle,
+        shutdown_tx,
+    }))
+}
+
+async fn serve_until_shutdown(
+    endpoint: Endpoint,
+    state: AppState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("HTTP/3 graceful shutdown started");
+                    endpoint.close(0u32.into(), b"shutdown");
+                    break;
+                }
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else {
+                    break;
+                };
+                if state.admission.is_shutting_down() {
+                    continue;
+                }
+                let state = state.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = handle_connection(incoming, state).await {
+                        error!(error = %err, "HTTP/3 connection error");
+                    }
+                });
+            }
+        }
+    }
+    endpoint.wait_idle().await;
+    info!("HTTP/3 endpoint idle");
 }
 
 fn build_server_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig> {
@@ -163,8 +205,6 @@ where
     while let Some(mut chunk) = stream.recv_data().await.context("recv h3 body")? {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         if body_bytes.len().saturating_add(bytes.len()) > max_body {
-            // Stop accepting more data; surface as 413 via the shared handler path
-            // by building a truncated request is wrong — return a direct 413.
             let response = Response::builder()
                 .status(axum::http::StatusCode::PAYLOAD_TOO_LARGE)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")

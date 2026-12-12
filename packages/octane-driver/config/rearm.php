@@ -61,6 +61,10 @@ return [
         'multipart_max_field_bytes' => env('REARM_MULTIPART_MAX_FIELD_BYTES', 1024 * 1024),
         'multipart_max_file_bytes' => env('REARM_MULTIPART_MAX_FILE_BYTES', 64 * 1024 * 1024),
         'multipart_max_total_bytes' => env('REARM_MULTIPART_MAX_TOTAL_BYTES', 64 * 1024 * 1024),
+        'max_inflight' => env('REARM_MAX_INFLIGHT', 2048),
+        'max_inflight_bytes' => env('REARM_MAX_INFLIGHT_BYTES', 256 * 1024 * 1024),
+        'max_connections' => env('REARM_MAX_CONNECTIONS', 4096),
+        'shutdown_drain_secs' => env('REARM_SHUTDOWN_DRAIN_SECS', 5),
 
         /*
         | Paths / runtime.

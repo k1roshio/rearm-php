@@ -1,3 +1,4 @@
+use crate::admission::{Admission, AdmissionReject};
 use crate::compress::{apply_encoding_headers, maybe_compress};
 use crate::config::{CompressMode, Config};
 use crate::multipart::{self, is_multipart};
@@ -19,6 +20,7 @@ use uuid::Uuid;
 pub struct AppState {
     pub pools: PoolSet,
     pub config: Arc<Config>,
+    pub admission: Arc<Admission>,
 }
 
 /// Transport metadata owned by the server (never taken from client headers).
@@ -76,6 +78,11 @@ pub async fn handle_request_with_transport(
         return static_res;
     }
 
+    let _conn = match state.admission.try_acquire_connection() {
+        Ok(g) => g,
+        Err(reject) => return admission_reject_response(reject),
+    };
+
     match dispatch_php(state, remote_addr, req, transport).await {
         Ok(res) => res,
         Err(err) => {
@@ -84,6 +91,17 @@ pub async fn handle_request_with_transport(
             public_error_response(classify_dispatch_error(&err), request_id)
         }
     }
+}
+
+fn admission_reject_response(reject: AdmissionReject) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    let kind = match reject {
+        AdmissionReject::ShuttingDown
+        | AdmissionReject::TooManyInflight
+        | AdmissionReject::TooManyBytes
+        | AdmissionReject::TooManyConnections => PublicErrorKind::ServiceUnavailable,
+    };
+    public_error_response(kind, request_id)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,6 +243,21 @@ async fn dispatch_php(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| route_path.clone());
 
+    let content_length = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    // Without Content-Length reserve nothing (settle after read). Do not assume max_body
+    // or a burst of GETs will exhaust the global byte budget and 413.
+    let reserve = content_length
+        .unwrap_or(0)
+        .min(state.config.max_body_bytes.max(1));
+    let mut req_guard = state
+        .admission
+        .try_begin_request(reserve)
+        .map_err(|_| anyhow::anyhow!("too many pending requests (queue full)"))?;
+
     let mut headers_map = header_map_to_string_map(&parts.headers);
     let request_headers = parts.headers.clone();
     // Never trust client-supplied X-Rearm-* — strip then set from transport.
@@ -287,6 +320,17 @@ async fn dispatch_php(
         )
     };
 
+    let actual_bytes = frame.body.len().saturating_add(
+        frame
+            .files
+            .as_ref()
+            .map(|f| f.iter().map(|e| e.size as usize).sum())
+            .unwrap_or(0),
+    );
+    req_guard
+        .settle_bytes(actual_bytes)
+        .map_err(|_| anyhow::anyhow!("too many pending requests (queue full)"))?;
+
     let mut php_response = state
         .pools
         .forward(&route_path, frame, upload_cleanup)
@@ -297,6 +341,7 @@ async fn dispatch_php(
     if let Some(total) = take_defer_ms(&mut php_response.headers, state.config.defer_max_ms) {
         park_client(total, state.config.defer_chunk_ms_effective()).await;
     }
+    drop(req_guard);
     Ok(php_response_to_http(
         state.config.compress,
         &request_headers,

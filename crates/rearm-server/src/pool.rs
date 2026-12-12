@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use sysinfo::{get_current_pid, Pid, ProcessesToUpdate, System};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::time::{interval, timeout, Duration, Instant};
 use tracing::{error, info, warn};
 
@@ -113,6 +113,8 @@ struct PoolInner {
     max_requests: u64,
     /// Max waiters in `wait_q` (0 = unlimited).
     max_pending: usize,
+    /// Wakes waiters / scale controller when free list or waiter pressure changes.
+    wake: Notify,
 }
 
 impl PoolInner {
@@ -147,6 +149,11 @@ impl PoolInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(id);
+        self.wake.notify_waiters();
+    }
+
+    fn signal_wake(&self) {
+        self.wake.notify_waiters();
     }
 
     fn prune_dead_waiters(&self) {
@@ -374,8 +381,9 @@ impl PoolInner {
             waiters: &self.waiters,
         };
 
-        // A release may have raced; drain free → FIFO.
+        // A release may have raced; drain free → FIFO. Wake scale controller.
         self.dispatch_free_to_waiters();
+        self.signal_wake();
 
         let mut rx = rx;
         loop {
@@ -389,17 +397,6 @@ impl PoolInner {
                 return Ok(None);
             }
 
-            let waiting = self.waiters.load(Ordering::Relaxed);
-            if self.can_scale_up(waiting) {
-                self.clear_queue_pressure();
-                let room = self.max_workers.saturating_sub(self.started_count());
-                let want = waiting.min(room).min(self.scale_up_batch).max(1);
-                let ready = self.scale_up_burst(want).await;
-                for id in ready {
-                    self.handoff_or_park(id);
-                }
-            }
-
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 alive.store(false, Ordering::Relaxed);
@@ -410,7 +407,7 @@ impl PoolInner {
                 return Err(anyhow!("timed out waiting for a free PHP worker"));
             }
 
-            let slice = left.min(Duration::from_millis(25));
+            // Event-driven: wake on handoff / scale / free-list changes (no 25ms poll).
             tokio::select! {
                 biased;
                 got = &mut rx => {
@@ -426,7 +423,11 @@ impl PoolInner {
                         }
                     }
                 }
-                _ = tokio::time::sleep(slice) => {
+                _ = self.wake.notified() => {
+                    self.dispatch_free_to_waiters();
+                }
+                _ = tokio::time::sleep(left.min(Duration::from_secs(1))) => {
+                    // Deadline progress only; scaling is handled by the controller.
                     self.dispatch_free_to_waiters();
                 }
             }
@@ -636,10 +637,12 @@ impl WorkerPool {
                 memory_limit_mb: config.memory_limit_mb,
                 max_requests: config.max_requests,
                 max_pending: config.max_pending,
+                wake: Notify::new(),
             }),
         };
 
         pool.spawn_monitor();
+        pool.spawn_scale_controller();
         Ok(pool)
     }
 
@@ -804,6 +807,40 @@ impl WorkerPool {
         }
     }
 
+    /// Dedicated scale-up controller — waiters no longer poll can_scale_up every 25ms.
+    fn spawn_scale_controller(&self) {
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let tick = Duration::from_millis(
+                inner.scale_up_queue.as_millis().clamp(25, 100) as u64,
+            );
+            loop {
+                // Wake on queue pressure changes; coarse tick covers scale_up_queue delay.
+                tokio::select! {
+                    _ = inner.wake.notified() => {}
+                    _ = tokio::time::sleep(tick) => {}
+                }
+                let waiting = inner.waiters.load(Ordering::Relaxed);
+                if waiting == 0 {
+                    continue;
+                }
+                if !inner.can_scale_up(waiting) {
+                    continue;
+                }
+                inner.clear_queue_pressure();
+                let room = inner.max_workers.saturating_sub(inner.started_count());
+                if room == 0 {
+                    continue;
+                }
+                let want = waiting.min(room).min(inner.scale_up_batch).max(1);
+                let ready = inner.scale_up_burst(want).await;
+                for id in ready {
+                    inner.handoff_or_park(id);
+                }
+            }
+        });
+    }
+
     fn spawn_monitor(&self) {
         let inner = self.inner.clone();
         tokio::spawn(async move {
@@ -824,6 +861,7 @@ impl WorkerPool {
                     for id in ready {
                         inner.handoff_or_park(id);
                     }
+                    inner.signal_wake();
                 }
 
                 let started = inner

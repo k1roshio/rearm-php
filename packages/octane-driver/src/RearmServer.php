@@ -67,6 +67,10 @@ final class RearmServer
         'multipart_max_field_bytes' => 'REARM_MULTIPART_MAX_FIELD_BYTES',
         'multipart_max_file_bytes' => 'REARM_MULTIPART_MAX_FILE_BYTES',
         'multipart_max_total_bytes' => 'REARM_MULTIPART_MAX_TOTAL_BYTES',
+        'max_inflight' => 'REARM_MAX_INFLIGHT',
+        'max_inflight_bytes' => 'REARM_MAX_INFLIGHT_BYTES',
+        'max_connections' => 'REARM_MAX_CONNECTIONS',
+        'shutdown_drain_secs' => 'REARM_SHUTDOWN_DRAIN_SECS',
     ];
 
     /**
