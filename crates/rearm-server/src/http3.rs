@@ -1,5 +1,5 @@
-use crate::admission::RequestGuard;
-use crate::handler::{handle_request_with_admitted_body, AppState, TransportInfo};
+use crate::admission::{EgressGuard, RequestGuard};
+use crate::handler::{handle_request_with_admitted_body, AppState, HandledRequest, TransportInfo};
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::http::{header, HeaderName, HeaderValue, Request, Response};
@@ -14,19 +14,27 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
-/// Running HTTP/3 listener with a shutdown signal.
+/// Running HTTP/3 listener. Shutdown carries the absolute drain deadline from SIGTERM.
 pub struct Http3Handle {
     pub handle: tokio::task::JoinHandle<()>,
-    shutdown_tx: watch::Sender<bool>,
+    /// `None` = running; `Some(deadline)` = stop-accept and drain until deadline.
+    shutdown_tx: watch::Sender<Option<Instant>>,
+    /// Endpoint for force-close if the listener task is aborted.
+    endpoint: Endpoint,
 }
 
 impl Http3Handle {
-    pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+    pub fn shutdown_at(&self, deadline: Instant) {
+        let _ = self.shutdown_tx.send(Some(deadline));
+    }
+
+    pub fn force_close(&self) {
+        self.endpoint.close(0u32.into(), b"force-shutdown");
     }
 }
 
@@ -37,7 +45,6 @@ pub async fn maybe_serve(
     cert: Option<&Path>,
     key: Option<&Path>,
     state: AppState,
-    drain_deadline: Duration,
 ) -> Result<Option<Http3Handle>> {
     if !enabled {
         info!("HTTP/3 disabled (REARM_HTTP3=false / --http3 not set)");
@@ -63,14 +70,16 @@ pub async fn maybe_serve(
     let endpoint = Endpoint::server(server_config, listen).context("bind HTTP/3 endpoint")?;
     info!(%listen, "HTTP/3 listening");
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(None);
+    let endpoint_for_task = endpoint.clone();
     let handle = tokio::spawn(async move {
-        serve_until_shutdown(endpoint, state, shutdown_rx, drain_deadline).await;
+        serve_until_shutdown(endpoint_for_task, state, shutdown_rx).await;
     });
 
     Ok(Some(Http3Handle {
         handle,
         shutdown_tx,
+        endpoint,
     }))
 }
 
@@ -79,9 +88,11 @@ struct ActiveConnGuard {
 }
 
 impl ActiveConnGuard {
-    fn new(active: Arc<AtomicUsize>) -> Self {
+    fn new(active: &Arc<AtomicUsize>) -> Self {
         active.fetch_add(1, Ordering::AcqRel);
-        Self { active }
+        Self {
+            active: Arc::clone(active),
+        }
     }
 }
 
@@ -94,21 +105,24 @@ impl Drop for ActiveConnGuard {
 async fn serve_until_shutdown(
     endpoint: Endpoint,
     state: AppState,
-    mut shutdown_rx: watch::Receiver<bool>,
-    drain_deadline: Duration,
+    mut shutdown_rx: watch::Receiver<Option<Instant>>,
 ) {
     let active = Arc::new(AtomicUsize::new(0));
-    // Absolute deadline shared with main's drain window.
-    let deadline = Instant::now() + drain_deadline;
+    let mut conn_tasks = JoinSet::new();
+    let mut drain_deadline: Option<Instant> = None;
 
     loop {
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("HTTP/3 stop-accept; draining in-flight connections");
+                if let Some(deadline) = *shutdown_rx.borrow() {
+                    info!(?deadline, "HTTP/3 stop-accept; draining in-flight connections");
+                    drain_deadline = Some(deadline);
                     break;
                 }
+            }
+            joined = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                let _ = joined;
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
@@ -119,16 +133,14 @@ async fn serve_until_shutdown(
                 }
                 let conn_guard = match state.admission.try_acquire_connection() {
                     Ok(g) => g,
-                    Err(_) => {
-                        // Refuse over-limit / shutting-down QUIC handshakes.
-                        continue;
-                    }
+                    Err(_) => continue,
                 };
                 let state = state.clone();
-                let active = Arc::clone(&active);
                 let mut drain_rx = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    let _active = ActiveConnGuard::new(active);
+                // Count before spawn so a pre-poll shutdown still waits for this conn.
+                let active_guard = ActiveConnGuard::new(&active);
+                conn_tasks.spawn(async move {
+                    let _active = active_guard;
                     let _conn_guard = conn_guard;
                     if let Err(err) = handle_connection(incoming, state, &mut drain_rx).await {
                         error!(error = %err, "HTTP/3 connection error");
@@ -138,19 +150,30 @@ async fn serve_until_shutdown(
         }
     }
 
-    // Wait for accepted connections to finish requests (GOAWAY per connection).
-    while active.load(Ordering::Acquire) > 0 {
+    let deadline = drain_deadline.unwrap_or_else(Instant::now);
+
+    // Wait for accepted connections / JoinSet to finish or deadline.
+    while active.load(Ordering::Acquire) > 0 || !conn_tasks.is_empty() {
         if Instant::now() >= deadline {
             warn!(
                 remaining = active.load(Ordering::Relaxed),
+                tasks = conn_tasks.len(),
                 "HTTP/3 drain deadline reached; closing endpoint"
             );
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::select! {
+            joined = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                let _ = joined;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
     }
 
     endpoint.close(0u32.into(), b"shutdown");
+    conn_tasks.abort_all();
+    while conn_tasks.join_next().await.is_some() {}
+
     let idle_wait = deadline.saturating_duration_since(Instant::now());
     if !idle_wait.is_zero() {
         let _ = tokio::time::timeout(idle_wait, endpoint.wait_idle()).await;
@@ -212,7 +235,7 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
 async fn handle_connection(
     incoming: quinn::Incoming,
     state: AppState,
-    drain_rx: &mut watch::Receiver<bool>,
+    drain_rx: &mut watch::Receiver<Option<Instant>>,
 ) -> Result<()> {
     let conn = incoming.await.context("accept quic connection")?;
     let remote = conn.remote_address().to_string();
@@ -222,11 +245,10 @@ async fn handle_connection(
         .context("h3 handshake")?;
 
     let mut goaway_sent = false;
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = JoinSet::new();
 
     loop {
-        if !goaway_sent && *drain_rx.borrow() {
-            // Refuse new streams; let accepted requests finish.
+        if !goaway_sent && drain_rx.borrow().is_some() {
             if let Err(err) = h3_conn.shutdown(0).await {
                 warn!(error = %err, "HTTP/3 GOAWAY failed");
             } else {
@@ -238,7 +260,7 @@ async fn handle_connection(
         tokio::select! {
             biased;
             _ = drain_rx.changed(), if !goaway_sent => {
-                continue; // loop re-checks and sends GOAWAY
+                continue;
             }
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 let _ = joined;
@@ -300,7 +322,7 @@ where
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .body(Body::from("Payload Too Large"))
                 .context("build 413 response")?;
-            return send_h3_response(&mut stream, response).await;
+            return send_h3_response(&mut stream, response, None).await;
         }
     }
 
@@ -314,7 +336,7 @@ where
                 .header(header::RETRY_AFTER, "1")
                 .body(Body::from("Service Unavailable"))
                 .context("build 503 response")?;
-            return send_h3_response(&mut stream, response).await;
+            return send_h3_response(&mut stream, response, None).await;
         }
     };
 
@@ -333,7 +355,7 @@ where
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .body(Body::from("Payload Too Large"))
                 .context("build 413 response")?;
-            return send_h3_response(&mut stream, response).await;
+            return send_h3_response(&mut stream, response, None).await;
         }
         Err(BodyReadError::Overloaded) => {
             let response = Response::builder()
@@ -342,13 +364,13 @@ where
                 .header(header::RETRY_AFTER, "1")
                 .body(Body::from("Service Unavailable"))
                 .context("build 503 response")?;
-            return send_h3_response(&mut stream, response).await;
+            return send_h3_response(&mut stream, response, None).await;
         }
         Err(BodyReadError::Other(err)) => return Err(err),
     };
     req_guard.release_ingress_to(body_bytes.len());
 
-    let response = handle_request_with_admitted_body(
+    let HandledRequest { response, egress } = handle_request_with_admitted_body(
         state,
         remote,
         parts,
@@ -360,7 +382,8 @@ where
         },
     )
     .await;
-    send_h3_response(&mut stream, response).await
+    // Keep egress until after QUIC send completes.
+    send_h3_response(&mut stream, response, egress).await
 }
 
 enum BodyReadError {
@@ -392,7 +415,6 @@ where
         if next_len > max_body {
             return Err(BodyReadError::TooLarge);
         }
-        // Charge before copying into the Vec.
         if next_len > req_guard.ingress_reserved() {
             let extra = next_len - req_guard.ingress_reserved();
             if req_guard.try_charge_ingress(extra).is_err() {
@@ -408,6 +430,7 @@ where
 async fn send_h3_response<T>(
     stream: &mut h3::server::RequestStream<T, Bytes>,
     response: Response<Body>,
+    egress: Option<EgressGuard>,
 ) -> Result<()>
 where
     T: h3::quic::RecvStream + h3::quic::SendStream<Bytes>,
@@ -420,7 +443,6 @@ where
         .to_bytes();
 
     let mut h3_res = Response::from_parts(parts, ());
-    // HTTP/3 forbids connection-specific headers.
     h3_res.headers_mut().remove(header::CONNECTION);
     h3_res
         .headers_mut()
@@ -437,11 +459,19 @@ where
         .await
         .context("send h3 response headers")?;
     if !collected.is_empty() {
-        stream
-            .send_data(collected)
-            .await
-            .context("send h3 response body")?;
+        // Bounded chunks so a cancel can drop mid-send with egress still held.
+        const CHUNK: usize = 64 * 1024;
+        let mut offset = 0;
+        while offset < collected.len() {
+            let end = (offset + CHUNK).min(collected.len());
+            stream
+                .send_data(collected.slice(offset..end))
+                .await
+                .context("send h3 response body")?;
+            offset = end;
+        }
     }
     stream.finish().await.context("finish h3 response")?;
+    drop(egress);
     Ok(())
 }

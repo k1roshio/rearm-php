@@ -122,6 +122,8 @@ struct PoolInner {
     wake: Notify,
     /// When true, scale controller and monitor stop mutating capacity.
     draining: std::sync::atomic::AtomicBool,
+    /// OS pids for force-kill without awaiting the worker mutex (0 = none).
+    live_pids: Vec<std::sync::atomic::AtomicU32>,
 }
 
 impl PoolInner {
@@ -132,6 +134,21 @@ impl PoolInner {
             .iter()
             .filter(|s| **s)
             .count()
+    }
+
+    fn set_live_pid(&self, id: usize, pid: Option<u32>) {
+        if let Some(slot) = self.live_pids.get(id) {
+            slot.store(pid.unwrap_or(0), Ordering::Release);
+        }
+    }
+
+    fn live_pid(&self, id: usize) -> Option<u32> {
+        let pid = self.live_pids.get(id)?.load(Ordering::Acquire);
+        if pid == 0 {
+            None
+        } else {
+            Some(pid)
+        }
     }
 
     fn mark_busy(&self, id: usize) {
@@ -304,6 +321,8 @@ impl PoolInner {
                 };
                 match start_result {
                     Ok(()) => {
+                        let pid = inner.slots[id].lock().await.pid();
+                        inner.set_live_pid(id, pid);
                         inner.scale_ups.fetch_add(1, Ordering::Relaxed);
                         info!(
                             pool = %inner.name,
@@ -645,8 +664,18 @@ impl WorkerPool {
                 max_pending: config.max_pending,
                 wake: Notify::new(),
                 draining: std::sync::atomic::AtomicBool::new(false),
+                live_pids: (0..max)
+                    .map(|_| std::sync::atomic::AtomicU32::new(0))
+                    .collect(),
             }),
         };
+
+        // Publish pids for force-kill without waiting on worker locks.
+        for id in 0..max {
+            if let Ok(worker) = pool.inner.slots[id].try_lock() {
+                pool.inner.set_live_pid(id, worker.pid());
+            }
+        }
 
         pool.spawn_monitor();
         pool.spawn_scale_controller();
@@ -967,8 +996,17 @@ impl WorkerPool {
                     }
                     if let Ok(mut worker) = slot.try_lock() {
                         worker.shutdown().await;
-                    } else {
-                        warn!(pool = %self.inner.name, worker = id, "worker lock busy during force shutdown");
+                        self.inner.live_pids[id].store(0, Ordering::Release);
+                    } else if let Some(pid) = self.inner.live_pid(id) {
+                        // Busy IPC mutex — kill without waiting on the lock.
+                        crate::worker::Worker::force_kill_pid(pid);
+                        self.inner.live_pids[id].store(0, Ordering::Release);
+                        warn!(
+                            pool = %self.inner.name,
+                            worker = id,
+                            pid,
+                            "force-killed busy worker by pid"
+                        );
                     }
                 }
             }
@@ -1302,7 +1340,13 @@ fn path_matches(path: &str, pattern: &str) -> bool {
 
 async fn restart_worker(worker: &mut Worker, donor: &Option<DonorHandle>) -> Result<()> {
     worker.shutdown().await;
-    start_worker(worker, donor).await
+    start_worker(worker, donor).await?;
+    worker.publish_live_pid();
+    Ok(())
+}
+
+fn sync_live_pid(inner: &PoolInner, id: usize, worker: &Worker) {
+    inner.set_live_pid(id, worker.pid());
 }
 
 /// Run one request. Returns `(response, needs_recycle)` so the caller can
@@ -1315,6 +1359,7 @@ async fn run_on_worker(
     let mut worker = inner.slots[id].lock().await;
     if worker.has_exited() {
         restart_worker(&mut worker, &inner.donor).await?;
+        sync_live_pid(inner, id, &worker);
         {
             let mut flags = inner.started.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = flags.get_mut(id) {
@@ -1336,12 +1381,14 @@ async fn run_on_worker(
         Ok(Err(err)) => {
             worker.stream = None;
             let _ = restart_worker(&mut worker, &inner.donor).await;
+            sync_live_pid(inner, id, &worker);
             Err(err)
         }
         Err(_) => {
             warn!(worker = id, "PHP worker handle timed out; restarting");
             worker.stream = None;
             let _ = restart_worker(&mut worker, &inner.donor).await;
+            sync_live_pid(inner, id, &worker);
             Err(anyhow!("PHP worker timed out after 30s"))
         }
     }

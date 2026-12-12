@@ -1,6 +1,8 @@
-use crate::admission::{Admission, AdmissionReject, RequestGuard};
+use crate::admission::{Admission, AdmissionReject, EgressGuard, RequestGuard};
 use crate::compress::{apply_encoding_headers, maybe_compress};
-use crate::config::{CompressMode, Config};
+use crate::config::Config;
+#[cfg(test)]
+use crate::config::CompressMode;
 use crate::multipart::{self, is_multipart, UploadCleanup};
 use crate::pool::PoolSet;
 use crate::static_files;
@@ -8,12 +10,55 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use futures::StreamExt;
+use http_body::Frame;
 use rearm_protocol::RequestFrame;
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tracing::error;
 use uuid::Uuid;
+
+/// Response plus optional egress permit (H3 holds it until send completes).
+pub struct HandledRequest {
+    pub response: Response,
+    pub egress: Option<EgressGuard>,
+}
+
+/// Body that keeps an egress permit alive until the transport drops/polls it out.
+struct GuardedBytesBody {
+    data: Option<Bytes>,
+    _guard: EgressGuard,
+}
+
+impl http_body::Body for GuardedBytesBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.data.take() {
+            Some(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match &self.data {
+            Some(data) => http_body::SizeHint::with_exact(data.len() as u64),
+            None => http_body::SizeHint::with_exact(0),
+        }
+    }
+}
 
 /// Shared application state for HTTP/1.1 and HTTP/3.
 #[derive(Clone)]
@@ -61,12 +106,55 @@ pub async fn handle_request_with_transport(
     }
 
     match dispatch_php(state, remote_addr, req, transport).await {
-        Ok(res) => res,
+        Ok(handled) => finalize_http1(handled),
         Err(err) => map_dispatch_err(err),
     }
 }
 
-/// HTTP/3 path: body already read under admission; continue with held guard.
+/// HTTP/1: move egress into the body so Hyper holds it until send/drop.
+fn finalize_http1(handled: HandledRequest) -> Response {
+    let HandledRequest { response, egress } = handled;
+    let Some(egress) = egress else {
+        return response;
+    };
+    let (parts, body) = response.into_parts();
+    // PHP responses are fully buffered; take Content-Length as the byte count.
+    let len = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    // Body was built as Body::from(Vec); collect via size is not available sync.
+    // Rebuild from empty+guard only if empty; otherwise keep polling via wrapper
+    // that reads the existing body once through a side channel — use known bytes
+    // stored in extensions by forward_and_respond.
+    if let Some(bytes) = parts.extensions.get::<BufferedBodyBytes>() {
+        let data = bytes.0.clone();
+        let mut parts = parts;
+        parts.extensions.remove::<BufferedBodyBytes>();
+        return Response::from_parts(
+            parts,
+            Body::new(GuardedBytesBody {
+                data: Some(data),
+                _guard: egress,
+            }),
+        );
+    }
+    let _ = (body, len);
+    Response::from_parts(
+        parts,
+        Body::new(GuardedBytesBody {
+            data: Some(Bytes::new()),
+            _guard: egress,
+        }),
+    )
+}
+
+#[derive(Clone)]
+struct BufferedBodyBytes(Bytes);
+
+/// HTTP/3 path: body already read under admission; egress returned for send ownership.
 pub async fn handle_request_with_admitted_body(
     state: AppState,
     remote_addr: String,
@@ -74,12 +162,15 @@ pub async fn handle_request_with_admitted_body(
     body: Vec<u8>,
     req_guard: RequestGuard,
     transport: TransportInfo,
-) -> Response {
+) -> HandledRequest {
     let method = parts.method.clone();
     let path = parts.uri.path().to_string();
 
     if method == Method::GET && path == "/__rearm/health" {
-        return health_response();
+        return HandledRequest {
+            response: health_response(),
+            egress: None,
+        };
     }
     if method == Method::GET && path == "/__rearm/metrics" {
         if !metrics_authorized(
@@ -87,24 +178,36 @@ pub async fn handle_request_with_admitted_body(
             &parts.headers,
             parts.uri.query(),
         ) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [("content-type", "text/plain; charset=utf-8")],
-                "Unauthorized",
-            )
-                .into_response();
+            return HandledRequest {
+                response: (
+                    StatusCode::UNAUTHORIZED,
+                    [("content-type", "text/plain; charset=utf-8")],
+                    "Unauthorized",
+                )
+                    .into_response(),
+                egress: None,
+            };
         }
-        return metrics_response(state, parts.uri.query()).await;
+        return HandledRequest {
+            response: metrics_response(state, parts.uri.query()).await,
+            egress: None,
+        };
     }
     if let Some(static_res) =
         static_files::maybe_static_response(&state.config.public_dir(), &method, &path).await
     {
-        return static_res;
+        return HandledRequest {
+            response: static_res,
+            egress: None,
+        };
     }
 
     match dispatch_php_prepared(state, remote_addr, parts, body, req_guard, transport).await {
-        Ok(res) => res,
-        Err(err) => map_dispatch_err(err),
+        Ok(handled) => handled,
+        Err(err) => HandledRequest {
+            response: map_dispatch_err(err),
+            egress: None,
+        },
     }
 }
 
@@ -296,7 +399,7 @@ async fn dispatch_php(
     remote_addr: String,
     req: Request<Body>,
     transport: TransportInfo,
-) -> anyhow::Result<Response> {
+) -> anyhow::Result<HandledRequest> {
     let (parts, body) = req.into_parts();
     let route_path = parts.uri.path().to_string();
 
@@ -406,7 +509,7 @@ async fn dispatch_php_prepared(
     body: Vec<u8>,
     mut req_guard: RequestGuard,
     transport: TransportInfo,
-) -> anyhow::Result<Response> {
+) -> anyhow::Result<HandledRequest> {
     let route_path = parts.uri.path().to_string();
 
     if state.pools.is_path_admission_saturated(&route_path) {
@@ -499,24 +602,76 @@ async fn forward_and_respond(
     uploads: UploadCleanup,
     req_guard: RequestGuard,
     request_headers: HeaderMap,
-) -> anyhow::Result<Response> {
-    // Uploads stay in the PHP task; guard returns with the response for egress.
+) -> anyhow::Result<HandledRequest> {
+    // Uploads stay in the PHP task; guard returns for egress ownership.
     let (mut php_response, mut req_guard) = state
         .pools
         .forward(&route_path, frame, uploads, req_guard)
         .await?;
 
-    req_guard
-        .try_charge_egress(php_response.body.len())
-        .map_err(map_admission_err)?;
-
     if let Some(total) = take_defer_ms(&mut php_response.headers, state.config.defer_max_ms) {
         park_client(total, state.config.defer_chunk_ms_effective()).await;
     }
-    let res = php_response_to_http(state.config.compress, &request_headers, php_response);
-    // Hold permits through buffered response construction / defer park.
-    drop(req_guard);
-    Ok(res)
+
+    let mut headers = HeaderMap::new();
+    for (k, v) in &php_response.headers {
+        let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
+            continue;
+        };
+        let lower = k.to_ascii_lowercase();
+        if lower == "transfer-encoding" || lower == "connection" {
+            continue;
+        }
+        if lower == "set-cookie" {
+            for line in v.split('\n').filter(|s| !s.is_empty()) {
+                if let Ok(value) = HeaderValue::from_str(line) {
+                    headers.append(header::SET_COOKIE, value);
+                }
+            }
+            continue;
+        }
+        if let Ok(value) = HeaderValue::from_str(v) {
+            headers.append(name, value);
+        }
+    }
+
+    let (body, encoding) = maybe_compress(
+        state.config.compress,
+        &request_headers,
+        &headers,
+        php_response.body,
+    );
+    apply_encoding_headers(&mut headers, encoding);
+
+    // Charge actual staged bytes (post-compression), then split egress ownership.
+    req_guard
+        .try_charge_egress(body.len())
+        .map_err(map_admission_err)?;
+    let egress = req_guard.take_egress();
+    drop(req_guard); // release ingress/disk/inflight; egress lives until send/drop
+
+    let bytes = Bytes::from(body);
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&bytes.len().to_string()).unwrap_or(HeaderValue::from_static("0")),
+    );
+    headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    headers.insert(
+        HeaderName::from_static("keep-alive"),
+        HeaderValue::from_static("timeout=60"),
+    );
+
+    let status =
+        StatusCode::from_u16(php_response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut res = Response::new(Body::from(bytes.clone()));
+    *res.status_mut() = status;
+    *res.headers_mut() = headers;
+    res.extensions_mut().insert(BufferedBodyBytes(bytes));
+
+    Ok(HandledRequest {
+        response: res,
+        egress: Some(egress),
+    })
 }
 
 fn transport_headers(headers: &HeaderMap, transport: TransportInfo) -> HashMap<String, String> {
@@ -606,6 +761,7 @@ fn header_map_to_string_map(headers: &HeaderMap) -> HashMap<String, String> {
     map
 }
 
+#[cfg(test)]
 fn php_response_to_http(
     compress: CompressMode,
     request_headers: &HeaderMap,

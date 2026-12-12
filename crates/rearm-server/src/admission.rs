@@ -210,6 +210,16 @@ impl RequestGuard {
         }
     }
 
+    /// Split egress ownership so ingress/disk/inflight can drop while the
+    /// response body is still held by the transport.
+    pub fn take_egress(&mut self) -> EgressGuard {
+        let bytes = std::mem::take(&mut self.egress_bytes);
+        EgressGuard {
+            admission: Arc::clone(&self.admission),
+            bytes,
+        }
+    }
+
     /// Charge upload spool disk before writing a chunk to a temp file.
     pub fn try_charge_disk(&mut self, n: usize) -> Result<(), AdmissionReject> {
         if n == 0 {
@@ -265,6 +275,23 @@ impl Drop for RequestGuard {
                 .disk_bytes
                 .fetch_sub(self.disk_bytes, Ordering::AcqRel);
             self.disk_bytes = 0;
+        }
+    }
+}
+
+/// Egress RAM permit that must outlive transport send / body drop.
+pub struct EgressGuard {
+    admission: Arc<Admission>,
+    bytes: usize,
+}
+
+impl Drop for EgressGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.admission
+                .egress_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.bytes = 0;
         }
     }
 }
@@ -328,6 +355,18 @@ mod tests {
             Err(AdmissionReject::TooManyEgress)
         ));
         assert_eq!(a.egress_bytes(), 40);
+    }
+
+    #[test]
+    fn take_egress_transfers_without_double_release() {
+        let a = Admission::new(10, 1024, 100, 1024, 10);
+        let mut g = a.try_begin_request(0).unwrap();
+        g.try_charge_egress(40).unwrap();
+        let egress = g.take_egress();
+        drop(g);
+        assert_eq!(a.egress_bytes(), 40);
+        drop(egress);
+        assert_eq!(a.egress_bytes(), 0);
     }
 
     #[test]

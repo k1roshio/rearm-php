@@ -73,7 +73,6 @@ async fn main() -> Result<()> {
         config.cert.as_deref(),
         config.key.as_deref(),
         state.clone(),
-        drain,
     )
     .await
     {
@@ -105,7 +104,8 @@ async fn main() -> Result<()> {
     pools.begin_drain();
     let _ = shutdown_tx.send(());
     if let Some(ref h3) = http3 {
-        h3.shutdown();
+        // Absolute deadline from SIGTERM — not from listener start.
+        h3.shutdown_at(deadline);
     }
 
     let h1_left = deadline.saturating_duration_since(Instant::now());
@@ -124,7 +124,8 @@ async fn main() -> Result<()> {
             Ok(Ok(())) => info!("HTTP/3 drained"),
             Ok(Err(err)) => warn!(error = %err, "HTTP/3 task join failed"),
             Err(_) => {
-                warn!("HTTP/3 drain timed out; aborting");
+                warn!("HTTP/3 drain timed out; force-closing endpoint");
+                h3.force_close();
                 h3.handle.abort();
             }
         }
