@@ -133,8 +133,8 @@ pub struct Config {
 
     /// Scale-up via pcntl_fork from a shared warm PHP donor (CoW).
     ///
-    /// Currently ignored (forced off): fork attach lacks durable pidfd/SCM_RIGHTS
-    /// ownership and can orphan children on drain/timeout. Cold spawn only.
+    /// Requires Linux. Uses donor-authoritative ACK/Abort + post-connect pidfd
+    /// registration. Falls back to cold spawn when fork fails after Abort.
     #[arg(long, env = "REARM_FORK_SCALE", default_value_t = false)]
     pub fork_scale: bool,
 

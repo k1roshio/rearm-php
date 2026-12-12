@@ -1527,15 +1527,32 @@ pub struct PoolSet {
 
 impl PoolSet {
     pub async fn start(config: &Config) -> Result<Self> {
-        // Fork scale is disabled until SCM_RIGHTS / donor abort ownership lands.
-        if config.fork_scale {
-            warn!(
-                "REARM_FORK_SCALE=true ignored: unsafe bare-PID fork attach disabled; using cold spawn"
-            );
+        let donor: Option<DonorHandle> = if config.fork_scale {
+            if !crate::donor::fork_scale_supported() {
+                warn!(
+                    "REARM_FORK_SCALE=true but warm fork unsupported on this platform; cold spawn"
+                );
+                None
+            } else {
+                match DonorHandle::start(config).await {
+                    Ok(d) => {
+                        info!(effective_fork_scale = true, "warm fork donor ready");
+                        Some(d)
+                    }
+                    Err(err) => {
+                        warn!(
+                            %err,
+                            effective_fork_scale = false,
+                            "donor start failed; cold spawn fallback"
+                        );
+                        None
+                    }
+                }
+            }
         } else {
-            info!("fork scale-up disabled (cold spawn only)");
-        }
-        let donor: Option<DonorHandle> = None;
+            info!(effective_fork_scale = false, "fork scale-up disabled (cold spawn only)");
+            None
+        };
 
         let paths = config.long_paths_list();
         if paths.is_empty() {
@@ -1681,11 +1698,30 @@ impl PoolSet {
         let (cpu_pct, host_cpus) = sample_cpu(&pids);
         let cpu_pct = (cpu_pct * 10.0).round() / 10.0;
 
+        let effective_fork = self
+            .donor
+            .as_ref()
+            .is_some_and(|d| d.is_effective());
+        let (fork_ops, fork_fallbacks) = self
+            .donor
+            .as_ref()
+            .map(|d| (d.fork_ops(), d.fork_fallbacks()))
+            .unwrap_or((0, 0));
+        let startup_mode = if effective_fork {
+            "warm_fork"
+        } else {
+            "cold_spawn"
+        };
+
         let mut body = json!({
             "ok": true,
             "service": "rearm-server",
             "mode": mode,
             "fork_scale": self.donor.is_some(),
+            "effective_fork_scale": effective_fork,
+            "startup_mode": startup_mode,
+            "fork_ops": fork_ops,
+            "fork_fallbacks": fork_fallbacks,
             "totals": {
                 "started": started,
                 "busy": busy,
@@ -1721,9 +1757,11 @@ impl PoolSet {
 
         let mut lines = Vec::new();
         lines.push(format!(
-            "rearm-server mode={} fork_scale={}",
+            "rearm-server mode={} fork_scale={} effective_fork_scale={} startup_mode={}",
             value["mode"].as_str().unwrap_or("?"),
-            value["fork_scale"]
+            value["fork_scale"],
+            value["effective_fork_scale"],
+            value["startup_mode"].as_str().unwrap_or("?"),
         ));
         lines.push(format!(
             "totals started={} busy={} idle={} waiters={} rss_mb={} ups={} downs={}",

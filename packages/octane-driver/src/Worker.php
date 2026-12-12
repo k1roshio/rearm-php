@@ -45,6 +45,14 @@ final class Worker
      */
     private static array $orphanedAfterFork = [];
 
+    /**
+     * Pending fork operations awaiting Rust ACK/Abort (op_id → child pid).
+     * Donor remains authoritative for signal/reap until ACK or Abort.
+     *
+     * @var array<string, int>
+     */
+    private array $pendingForks = [];
+
     public function __construct(
         private readonly string $appRoot,
         /** Mutable: forked children rebind to a new UDS path. */
@@ -279,6 +287,10 @@ final class Worker
                     exit(0);
                 }
                 $response = $forked;
+            } elseif ($control === 'fork-abort') {
+                $response = $this->handleForkAbortControl($request);
+            } elseif ($control === 'fork-ack') {
+                $response = $this->handleForkAckControl($request);
             } else {
                 try {
                     $response = $handler($request);
@@ -320,14 +332,32 @@ final class Worker
         $headers = $request['headers'] ?? [];
         $sock = $this->headerValue($headers, 'rearm-fork-sock');
         $workerId = $this->headerValue($headers, 'rearm-fork-id');
+        $opId = $this->headerValue($headers, 'rearm-fork-op');
 
-        if ($sock === '' || ! function_exists('pcntl_fork')) {
+        if ($sock === '' || $opId === '' || ! function_exists('pcntl_fork')) {
+            $error = match (true) {
+                $sock === '' => 'missing rearm-fork-sock',
+                $opId === '' => 'missing rearm-fork-op',
+                default => 'pcntl_fork unavailable',
+            };
+
             return [
                 'status' => 500,
                 'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode(['ok' => false, 'error' => $error], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        if (isset($this->pendingForks[$opId])) {
+            // Idempotent: do not fork twice for the same operation_id.
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'application/json'],
                 'body' => json_encode([
-                    'ok' => false,
-                    'error' => $sock === '' ? 'missing rearm-fork-sock' : 'pcntl_fork unavailable',
+                    'ok' => true,
+                    'pid' => $this->pendingForks[$opId],
+                    'operation_id' => $opId,
+                    'replay' => true,
                 ], JSON_THROW_ON_ERROR),
             ];
         }
@@ -348,7 +378,7 @@ final class Worker
         if ($pid === 0) {
             // Child: hard-drop donor FDs, rebind identity, listen on $sock.
             try {
-                fwrite(STDERR, '[rearm-worker] child enter pid='.getmypid()." sock={$sock}\n");
+                fwrite(STDERR, '[rearm-worker] child enter pid='.getmypid()." sock={$sock} op={$opId}\n");
                 fflush(STDERR);
 
                 // 1) Abortive close of inherited donor streams (no PHP fclose flush).
@@ -372,6 +402,9 @@ final class Worker
                 putenv('REARM_WORKER_ROLE=worker');
                 $_ENV['REARM_WORKER_ROLE'] = 'worker';
                 $_SERVER['REARM_WORKER_ROLE'] = 'worker';
+                putenv('REARM_FORK_OP='.$opId);
+                $_ENV['REARM_FORK_OP'] = $opId;
+                $_SERVER['REARM_FORK_OP'] = $opId;
                 if ($workerId !== '') {
                     putenv('REARM_WORKER_ID='.$workerId);
                     $_ENV['REARM_WORKER_ID'] = $workerId;
@@ -379,7 +412,7 @@ final class Worker
                 }
 
                 $this->resetConnectionsAfterFork();
-                fwrite(STDERR, '[rearm-worker] forked child ready sock='.$sock." id={$workerId}\n");
+                fwrite(STDERR, '[rearm-worker] forked child ready sock='.$sock." id={$workerId} op={$opId}\n");
                 fflush(STDERR);
 
                 $this->serveAsForkedChild();
@@ -392,13 +425,99 @@ final class Worker
             return null;
         }
 
-        fwrite(STDERR, "[rearm-worker] donor forked child pid={$pid} sock={$sock}\n");
+        $this->pendingForks[$opId] = $pid;
+        fwrite(STDERR, "[rearm-worker] donor forked child pid={$pid} sock={$sock} op={$opId}\n");
         fflush(STDERR);
 
         return [
             'status' => 200,
             'headers' => ['content-type' => 'application/json'],
-            'body' => json_encode(['ok' => true, 'pid' => $pid], JSON_THROW_ON_ERROR),
+            'body' => json_encode([
+                'ok' => true,
+                'pid' => $pid,
+                'operation_id' => $opId,
+            ], JSON_THROW_ON_ERROR),
+        ];
+    }
+
+    /**
+     * @param  array{headers?: array<string, string>}  $request
+     * @return array{status: int, headers: array<string, string>, body: string}
+     */
+    private function handleForkAbortControl(array $request): array
+    {
+        $opId = $this->headerValue($request['headers'] ?? [], 'rearm-fork-op');
+        if ($opId === '') {
+            return [
+                'status' => 400,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode(['ok' => false, 'error' => 'missing rearm-fork-op'], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        $pid = $this->pendingForks[$opId] ?? null;
+        unset($this->pendingForks[$opId]);
+
+        $killed = false;
+        $reaped = false;
+        if (is_int($pid) && $pid > 0 && function_exists('posix_kill')) {
+            $killed = @posix_kill($pid, SIGKILL);
+            if (function_exists('pcntl_waitpid')) {
+                $status = 0;
+                $waited = @pcntl_waitpid($pid, $status, WNOHANG);
+                // Block briefly if still running — donor must confirm exit.
+                if ($waited === 0) {
+                    $waited = @pcntl_waitpid($pid, $status, 0);
+                }
+                $reaped = $waited === $pid || $waited === -1;
+            }
+            fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} killed=".($killed ? '1' : '0')." reaped=".($reaped ? '1' : '0')."\n");
+        } else {
+            fwrite(STDERR, "[rearm-worker] donor abort op={$opId} (no pending child)\n");
+        }
+
+        return [
+            'status' => 200,
+            'headers' => ['content-type' => 'application/json'],
+            'body' => json_encode([
+                'ok' => true,
+                'operation_id' => $opId,
+                'aborted' => true,
+                'pid' => $pid,
+                'killed' => $killed,
+                'reaped' => $reaped,
+            ], JSON_THROW_ON_ERROR),
+        ];
+    }
+
+    /**
+     * @param  array{headers?: array<string, string>}  $request
+     * @return array{status: int, headers: array<string, string>, body: string}
+     */
+    private function handleForkAckControl(array $request): array
+    {
+        $opId = $this->headerValue($request['headers'] ?? [], 'rearm-fork-op');
+        if ($opId === '') {
+            return [
+                'status' => 400,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode(['ok' => false, 'error' => 'missing rearm-fork-op'], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        $pid = $this->pendingForks[$opId] ?? null;
+        unset($this->pendingForks[$opId]);
+        fwrite(STDERR, "[rearm-worker] donor ack op={$opId} pid=".($pid ?? 0)."\n");
+
+        return [
+            'status' => 200,
+            'headers' => ['content-type' => 'application/json'],
+            'body' => json_encode([
+                'ok' => true,
+                'operation_id' => $opId,
+                'acked' => true,
+                'pid' => $pid,
+            ], JSON_THROW_ON_ERROR),
         ];
     }
 

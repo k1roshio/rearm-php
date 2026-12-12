@@ -47,7 +47,7 @@ pub struct Worker {
     /// Supervisor process registry (shared with the pool force-kill path).
     processes: Arc<ProcessRegistry>,
     /// Shared drain/spawn authorization (checked inside start, not via stale bool).
-    spawn_gate: Arc<SpawnGate>,
+    pub(crate) spawn_gate: Arc<SpawnGate>,
     /// Generation token from the last successful registry registration.
     registration: Option<u64>,
     /// Set when SIGKILL failed; blocks restart until supervisor clears.
@@ -263,9 +263,11 @@ impl Worker {
         }
     }
 
-    /// Adopt a PHP process created by the donor via `pcntl_fork`.
-    #[allow(dead_code)] // re-enabled with SCM_RIGHTS fork ownership
-    pub async fn attach_forked(&mut self, pid: u32) -> Result<()> {
+    /// Connect to a donor-forked child, then register pidfd.
+    ///
+    /// Donor remains kill/reap authority until Rust sends ACK. On failure the
+    /// caller must Abort via the donor — do not bare-PID kill here.
+    pub async fn attach_forked_pending(&mut self, pid: u32) -> Result<()> {
         if !self.spawn_gate.may_spawn() {
             return Err(anyhow!("attach refused: pool draining"));
         }
@@ -284,23 +286,36 @@ impl Worker {
             self.requests_handled = 0;
             self.cached_rss_mb = None;
             self.stream = None;
-            // Register immediately (pidfd). If this fails the child may already
-            // be gone or un-ownable — do not invent a bare-PID kill.
+            // CONNECT first — unique sock path is the handshake identity.
+            // Donor owns signal/reap until ACK; Rust must not kill by bare PID.
+            self.connect_with_retry(Duration::from_secs(10))
+                .await
+                .map_err(|err| {
+                    // Leave forked_pid set so owns_process blocks cold spawn until
+                    // clear_failed_attach / quarantine_failed_attach runs after Abort.
+                    err
+                })?;
             if let Err(err) = self.publish_process() {
-                self.forked_pid = None;
+                self.stream = None;
                 return Err(err);
             }
-            match self.connect_with_retry(Duration::from_secs(10)).await {
-                Ok(()) => {
-                    info!(worker = self.id, pid, "attached forked PHP worker");
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = self.force_kill_and_reap().await;
-                    Err(err)
-                }
-            }
+            info!(worker = self.id, pid, "attached forked PHP worker (pending ACK)");
+            Ok(())
         }
+    }
+
+    /// After confirmed donor Abort: drop local fork bookkeeping so cold spawn may proceed.
+    pub fn clear_failed_attach(&mut self) {
+        self.stream = None;
+        self.forked_pid = None;
+        self.registration = None;
+        self.quarantined = false;
+    }
+
+    /// Abort incomplete — keep quarantine so nothing reuses the slot blindly.
+    pub fn quarantine_failed_attach(&mut self) {
+        self.stream = None;
+        self.quarantined = true;
     }
 
     pub async fn cleanup_sock(&self) -> Result<()> {
