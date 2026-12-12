@@ -56,6 +56,10 @@ pub struct Worker {
     quarantined: bool,
     /// Warm-fork op in flight (before pid/registration) — blocks Empty reuse.
     fork_resolving: bool,
+    /// Active warm-fork operation id while resolving (supervisor token).
+    fork_op: Option<String>,
+    /// Scheduler start incarnation for this attempt (pool:slot:generation).
+    pub start_generation: u64,
     pub stream: Option<WorkerStream>,
     pub requests_handled: u64,
     /// Last RSS sample from the pool monitor (avoids `/proc` on the request path).
@@ -89,6 +93,8 @@ impl Worker {
             registration: None,
             quarantined: false,
             fork_resolving: false,
+            fork_op: None,
+            start_generation: 0,
             stream: None,
             requests_handled: 0,
             cached_rss_mb: None,
@@ -128,13 +134,15 @@ impl Worker {
     }
 
     /// Durable local mark for an in-flight warm-fork operation.
-    pub fn mark_fork_resolving(&mut self) {
+    pub fn mark_fork_resolving(&mut self, op: &str) {
         self.fork_resolving = true;
+        self.fork_op = Some(op.to_string());
     }
 
     /// Clear resolving flag after successful commit (process still owned via registration).
     pub fn clear_fork_resolving_only(&mut self) {
         self.fork_resolving = false;
+        self.fork_op = None;
     }
 
     /// Spawn the PHP process and wait until the socket accepts connections.
@@ -285,12 +293,11 @@ impl Worker {
         }
     }
 
-    /// Register pidfd, then connect to a donor-forked child.
+    /// Open pidfd / register identity for a donor-forked child (before connect).
     ///
-    /// pidfd must exist before connect so [`is_alive`] / connect_with_retry work
-    /// (forked workers have no Tokio `Child`). Donor still owns waitpid until ACK;
-    /// on failure the caller must Abort via the donor.
-    pub async fn attach_forked_pending(&mut self, pid: u32) -> Result<()> {
+    /// Caller must then `fork-pin` on the donor so PHP may release the identity
+    /// pin, then [`connect_forked_pending`].
+    pub fn register_forked_identity(&mut self, pid: u32) -> Result<()> {
         if !self.spawn_gate.may_spawn() {
             return Err(anyhow!("attach refused: pool draining"));
         }
@@ -301,7 +308,6 @@ impl Worker {
                 "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
             ))
         }
-
         #[cfg(unix)]
         {
             self.child = None;
@@ -309,24 +315,43 @@ impl Worker {
             self.requests_handled = 0;
             self.cached_rss_mb = None;
             self.stream = None;
-            // Durable identity BEFORE connect — without this, is_alive() is false
-            // (no Child, no registration) and every warm fork aborts into cold spawn.
             if let Err(err) = self.publish_process() {
                 self.forked_pid = None;
                 return Err(err);
             }
+            Ok(())
+        }
+    }
+
+    /// Connect after identity is registered and donor pin released.
+    pub async fn connect_forked_pending(&mut self) -> Result<()> {
+        if !self.spawn_gate.may_spawn() {
+            return Err(anyhow!("attach refused: pool draining"));
+        }
+        let pid = self.forked_pid.ok_or_else(|| {
+            anyhow!("connect_forked_pending: missing forked_pid (register identity first)")
+        })?;
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Err(anyhow!(
+                "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
+            ))
+        }
+        #[cfg(unix)]
+        {
             match self.connect_with_retry(Duration::from_secs(10)).await {
                 Ok(()) => {
                     info!(
                         worker = self.id,
                         pid,
                         pool = %self.pool_key,
+                        gen = self.start_generation,
                         "attached forked PHP worker (pending ACK)"
                     );
                     Ok(())
                 }
                 Err(err) => {
-                    // Keep registration + forked_pid for Abort / quarantine paths.
                     self.stream = None;
                     Err(err)
                 }
@@ -339,6 +364,7 @@ impl Worker {
         self.stream = None;
         self.forked_pid = None;
         self.fork_resolving = false;
+        self.fork_op = None;
         if let Some(gen) = self.registration.take() {
             self.processes.clear_if_generation(self.id, gen);
         }
@@ -349,7 +375,7 @@ impl Worker {
     pub fn quarantine_failed_attach(&mut self) {
         self.stream = None;
         self.fork_resolving = true;
-        // Keep registration if present so force paths can still signal.
+        // Keep registration / forked_pid if present so force paths can still signal.
         self.quarantined = true;
     }
 
@@ -463,12 +489,15 @@ impl Worker {
     /// Signal without dropping `Child` (kept for [`force_kill_and_reap`]).
     pub fn force_kill(&mut self) {
         self.stream = None;
-        self.forked_pid = None;
+        // Keep forked_pid while warm-fork is unresolved — remote Abort still needs it.
+        if !self.fork_resolving {
+            self.forked_pid = None;
+        }
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
         let Some(gen) = self.registration else {
-            // No registry token: only Child ownership remains.
+            // No registry token: only Child / forked ownership remains.
             return;
         };
         match self.processes.force_kill_registered(self.id, gen) {
@@ -548,7 +577,17 @@ impl Worker {
         }
         self.processes.clear_if_generation(self.id, gen);
         self.registration = None;
+        // Local registry gone is NOT proof warm-fork remote op is terminal.
+        if self.fork_resolving {
+            self.quarantined = true;
+            return Err(anyhow!(
+                "worker {} registry cleared but fork still resolving (op={:?}); refusing Empty",
+                self.id,
+                self.fork_op
+            ));
+        }
         self.quarantined = false;
+        self.forked_pid = None;
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&self.sock_path);

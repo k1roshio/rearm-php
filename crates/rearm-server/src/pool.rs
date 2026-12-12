@@ -680,6 +680,8 @@ impl PoolInner {
                     if worker.owns_process() {
                         Err(anyhow!("scale_up refused: slot {id} still owns a process"))
                     } else {
+                        // New start incarnation for pending fork / stale ACK isolation.
+                        worker.start_generation = worker.start_generation.wrapping_add(1);
                         start_worker(&mut worker, &inner.donor).await
                     }
                 };
@@ -986,6 +988,7 @@ impl WorkerPool {
             join.push(tokio::spawn(async move {
                 let start_result = {
                     let mut worker = slots[id].lock().await;
+                    worker.start_generation = worker.start_generation.wrapping_add(1);
                     start_worker(&mut worker, &donor).await
                 };
                 (id, start_result)
@@ -1919,6 +1922,7 @@ async fn restart_worker(
     if !spawn_gate.may_spawn() {
         return Err(anyhow!("pool draining; refusing worker start"));
     }
+    worker.start_generation = worker.start_generation.wrapping_add(1);
     start_worker(worker, donor).await
 }
 
