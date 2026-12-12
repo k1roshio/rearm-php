@@ -2,7 +2,7 @@ use crate::admission::RequestGuard;
 use crate::handler::{handle_request_with_admitted_body, AppState, TransportInfo};
 use anyhow::{Context, Result};
 use axum::body::Body;
-use axum::http::{header, HeaderValue, Request, Response};
+use axum::http::{header, HeaderName, HeaderValue, Request, Response};
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
 use quinn::crypto::rustls::QuicServerConfig;
@@ -74,6 +74,23 @@ pub async fn maybe_serve(
     }))
 }
 
+struct ActiveConnGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ActiveConnGuard {
+    fn new(active: Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self { active }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn serve_until_shutdown(
     endpoint: Endpoint,
     state: AppState,
@@ -81,6 +98,8 @@ async fn serve_until_shutdown(
     drain_deadline: Duration,
 ) {
     let active = Arc::new(AtomicUsize::new(0));
+    // Absolute deadline shared with main's drain window.
+    let deadline = Instant::now() + drain_deadline;
 
     loop {
         tokio::select! {
@@ -108,20 +127,18 @@ async fn serve_until_shutdown(
                 let state = state.clone();
                 let active = Arc::clone(&active);
                 let mut drain_rx = shutdown_rx.clone();
-                active.fetch_add(1, Ordering::AcqRel);
                 tokio::spawn(async move {
+                    let _active = ActiveConnGuard::new(active);
                     let _conn_guard = conn_guard;
                     if let Err(err) = handle_connection(incoming, state, &mut drain_rx).await {
                         error!(error = %err, "HTTP/3 connection error");
                     }
-                    active.fetch_sub(1, Ordering::AcqRel);
                 });
             }
         }
     }
 
     // Wait for accepted connections to finish requests (GOAWAY per connection).
-    let deadline = Instant::now() + drain_deadline;
     while active.load(Ordering::Acquire) > 0 {
         if Instant::now() >= deadline {
             warn!(
@@ -135,10 +152,7 @@ async fn serve_until_shutdown(
 
     endpoint.close(0u32.into(), b"shutdown");
     let idle_wait = deadline.saturating_duration_since(Instant::now());
-    if idle_wait.is_zero() {
-        // Already past deadline — brief wait then return.
-        let _ = tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
-    } else {
+    if !idle_wait.is_zero() {
         let _ = tokio::time::timeout(idle_wait, endpoint.wait_idle()).await;
     }
     info!("HTTP/3 endpoint closed");
@@ -358,7 +372,7 @@ enum BodyReadError {
 async fn read_h3_body_admitted<T>(
     stream: &mut h3::server::RequestStream<T, Bytes>,
     max_body: usize,
-    precharged: bool,
+    _precharged: bool,
     req_guard: &mut RequestGuard,
 ) -> Result<Vec<u8>, BodyReadError>
 where
@@ -373,20 +387,20 @@ where
         let Some(mut chunk) = chunk else {
             break;
         };
-        let bytes = chunk.copy_to_bytes(chunk.remaining());
-        if body_bytes.len().saturating_add(bytes.len()) > max_body {
+        let remaining = chunk.remaining();
+        let next_len = body_bytes.len().saturating_add(remaining);
+        if next_len > max_body {
             return Err(BodyReadError::TooLarge);
         }
-        if !precharged && req_guard.try_charge_ingress(bytes.len()).is_err() {
-            return Err(BodyReadError::Overloaded);
+        // Charge before copying into the Vec.
+        if next_len > req_guard.ingress_reserved() {
+            let extra = next_len - req_guard.ingress_reserved();
+            if req_guard.try_charge_ingress(extra).is_err() {
+                return Err(BodyReadError::Overloaded);
+            }
         }
+        let bytes = chunk.copy_to_bytes(remaining);
         body_bytes.extend_from_slice(&bytes);
-    }
-    if precharged && body_bytes.len() > req_guard.ingress_reserved() {
-        let extra = body_bytes.len() - req_guard.ingress_reserved();
-        if req_guard.try_charge_ingress(extra).is_err() {
-            return Err(BodyReadError::Overloaded);
-        }
     }
     Ok(body_bytes)
 }
@@ -406,6 +420,12 @@ where
         .to_bytes();
 
     let mut h3_res = Response::from_parts(parts, ());
+    // HTTP/3 forbids connection-specific headers.
+    h3_res.headers_mut().remove(header::CONNECTION);
+    h3_res
+        .headers_mut()
+        .remove(HeaderName::from_static("keep-alive"));
+    h3_res.headers_mut().remove(header::TRANSFER_ENCODING);
     h3_res.headers_mut().insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&collected.len().to_string())

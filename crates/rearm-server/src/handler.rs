@@ -145,11 +145,12 @@ fn map_dispatch_err(err: anyhow::Error) -> Response {
 #[allow(dead_code)]
 fn admission_reject_response(reject: AdmissionReject) -> Response {
     let request_id = Uuid::new_v4().to_string();
+    // Global budgets / capacity → 503; per-request size limits use 413 elsewhere.
     let kind = match reject {
-        AdmissionReject::TooManyBytes | AdmissionReject::TooManyDisk => {
-            PublicErrorKind::PayloadTooLarge
-        }
-        AdmissionReject::ShuttingDown
+        AdmissionReject::TooManyBytes
+        | AdmissionReject::TooManyDisk
+        | AdmissionReject::TooManyEgress
+        | AdmissionReject::ShuttingDown
         | AdmissionReject::TooManyInflight
         | AdmissionReject::TooManyConnections => PublicErrorKind::ServiceUnavailable,
     };
@@ -277,11 +278,16 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn map_admission_err(reject: AdmissionReject) -> anyhow::Error {
+    // Global admission exhaustion is temporary overload (503), not payload-too-large.
     match reject {
-        AdmissionReject::TooManyBytes | AdmissionReject::TooManyDisk => {
-            anyhow::anyhow!("body too large")
+        AdmissionReject::TooManyBytes
+        | AdmissionReject::TooManyDisk
+        | AdmissionReject::TooManyEgress
+        | AdmissionReject::TooManyInflight
+        | AdmissionReject::TooManyConnections
+        | AdmissionReject::ShuttingDown => {
+            anyhow::anyhow!("too many pending requests (queue full)")
         }
-        _ => anyhow::anyhow!("too many pending requests (queue full)"),
     }
 }
 
@@ -339,6 +345,7 @@ async fn dispatch_php(
             &state.config.upload_dir,
             state.config.multipart_limits(),
             &mut req_guard,
+            true, // charge form text as ingress
         )
         .await
         .map_err(|err| {
@@ -417,14 +424,16 @@ async fn dispatch_php_prepared(
     let max_body = state.config.max_body_bytes.max(1);
 
     let (frame, uploads) = if is_multipart(&parts.headers) {
-        // Raw H3 buffer was charged as ingress; re-parse charges form/disk instead.
-        req_guard.release_ingress_to(0);
+        // Keep raw-buffer ingress charged until Body is consumed by the parser.
+        // Form text is already covered by that charge; only disk is charged for files.
+        let form_budget_hint = body.len();
         let reconstructed = Request::from_parts(parts, Body::from(body));
         let parsed = multipart::parse_multipart(
             reconstructed,
             &state.config.upload_dir,
             state.config.multipart_limits(),
             &mut req_guard,
+            false, // raw body already reserved
         )
         .await
         .map_err(|err| {
@@ -435,6 +444,10 @@ async fn dispatch_php_prepared(
                 err
             }
         })?;
+        // Raw buffer is gone; keep ingress for remaining form strings only.
+        let form_bytes: usize = parsed.form.values().map(|v| v.len()).sum();
+        let _ = form_budget_hint;
+        req_guard.release_ingress_to(form_bytes);
         (
             RequestFrame {
                 method,
@@ -487,20 +500,23 @@ async fn forward_and_respond(
     req_guard: RequestGuard,
     request_headers: HeaderMap,
 ) -> anyhow::Result<Response> {
-    // RequestGuard + UploadCleanup move into the PHP task (outlive HTTP cancel).
-    let mut php_response = state
+    // Uploads stay in the PHP task; guard returns with the response for egress.
+    let (mut php_response, mut req_guard) = state
         .pools
         .forward(&route_path, frame, uploads, req_guard)
         .await?;
 
+    req_guard
+        .try_charge_egress(php_response.body.len())
+        .map_err(map_admission_err)?;
+
     if let Some(total) = take_defer_ms(&mut php_response.headers, state.config.defer_max_ms) {
         park_client(total, state.config.defer_chunk_ms_effective()).await;
     }
-    Ok(php_response_to_http(
-        state.config.compress,
-        &request_headers,
-        php_response,
-    ))
+    let res = php_response_to_http(state.config.compress, &request_headers, php_response);
+    // Hold permits through buffered response construction / defer park.
+    drop(req_guard);
+    Ok(res)
 }
 
 fn transport_headers(headers: &HeaderMap, transport: TransportInfo) -> HashMap<String, String> {
@@ -515,7 +531,7 @@ fn transport_headers(headers: &HeaderMap, transport: TransportInfo) -> HashMap<S
 async fn read_body_admitted(
     body: Body,
     limit: usize,
-    precharged: bool,
+    _precharged: bool,
     req_guard: &mut RequestGuard,
 ) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -529,21 +545,18 @@ async fn read_body_admitted(
                 anyhow::anyhow!(err)
             }
         })?;
-        if out.len().saturating_add(chunk.len()) > limit {
+        let next_len = out.len().saturating_add(chunk.len());
+        if next_len > limit {
             return Err(anyhow::anyhow!("body too large"));
         }
-        if !precharged {
+        // Charge any deficit before appending (covers CL lie / unknown length).
+        if next_len > req_guard.ingress_reserved() {
+            let extra = next_len - req_guard.ingress_reserved();
             req_guard
-                .try_charge_ingress(chunk.len())
+                .try_charge_ingress(extra)
                 .map_err(map_admission_err)?;
         }
         out.extend_from_slice(&chunk);
-    }
-    if precharged && out.len() > req_guard.ingress_reserved() {
-        let extra = out.len() - req_guard.ingress_reserved();
-        req_guard
-            .try_charge_ingress(extra)
-            .map_err(map_admission_err)?;
     }
     Ok(out)
 }
@@ -743,8 +756,8 @@ mod tests {
     }
 
     #[test]
-    fn admission_reject_maps_disk_to_413() {
+    fn admission_reject_maps_disk_to_503() {
         let res = admission_reject_response(AdmissionReject::TooManyDisk);
-        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

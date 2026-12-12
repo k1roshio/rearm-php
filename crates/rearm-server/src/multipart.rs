@@ -92,13 +92,17 @@ pub fn is_multipart(headers: &axum::http::HeaderMap) -> bool {
 
 /// Stream multipart parts: text fields into `form`, file parts onto `upload_dir`.
 ///
-/// Form text charges ingress RAM; file bytes charge disk. Temp files are owned by
-/// `ParsedMultipart::cleanup` and survive only while that RAII value lives.
+/// Form text charges ingress RAM when `charge_form_ingress` is true; file bytes
+/// always charge disk. Temp files are owned by `ParsedMultipart::cleanup`.
+///
+/// When the raw body was already charged (H3 full buffer), pass
+/// `charge_form_ingress = false` so RAM is not double-counted while the buffer lives.
 pub async fn parse_multipart(
     req: Request,
     upload_dir: &Path,
     limits: MultipartLimits,
     req_guard: &mut RequestGuard,
+    charge_form_ingress: bool,
 ) -> Result<ParsedMultipart> {
     fs::create_dir_all(upload_dir)
         .await
@@ -162,6 +166,7 @@ pub async fn parse_multipart(
                 &mut total_bytes,
                 limits,
                 req_guard,
+                charge_form_ingress,
             )
             .await
             .context("read form field")?;
@@ -192,8 +197,11 @@ fn unique_upload_path(upload_dir: &Path, original_name: &str) -> PathBuf {
 
 fn map_admission(err: AdmissionReject) -> anyhow::Error {
     match err {
-        AdmissionReject::TooManyBytes | AdmissionReject::TooManyDisk => {
-            anyhow::anyhow!("multipart payload too large")
+        // Global budget exhaustion → 503 (not per-request 413).
+        AdmissionReject::TooManyBytes
+        | AdmissionReject::TooManyDisk
+        | AdmissionReject::TooManyEgress => {
+            anyhow::anyhow!("too many pending requests (queue full)")
         }
         AdmissionReject::TooManyInflight
         | AdmissionReject::TooManyConnections
@@ -238,6 +246,7 @@ async fn read_field_text(
     total_bytes: &mut u64,
     limits: MultipartLimits,
     req_guard: &mut RequestGuard,
+    charge_form_ingress: bool,
 ) -> Result<String> {
     let mut buf = Vec::new();
     while let Some(chunk) = field.next().await {
@@ -249,9 +258,11 @@ async fn read_field_text(
         {
             bail!("multipart payload too large");
         }
-        req_guard
-            .try_charge_ingress(chunk.len())
-            .map_err(map_admission)?;
+        if charge_form_ingress {
+            req_guard
+                .try_charge_ingress(chunk.len())
+                .map_err(map_admission)?;
+        }
         buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -297,7 +308,7 @@ mod tests {
 
     #[test]
     fn disk_charge_rejects_before_write_budget_exceeded() {
-        let a = Admission::new(10, 1024 * 1024, 32, 10);
+        let a = Admission::new(10, 1024 * 1024, 1024 * 1024, 32, 10);
         let mut g = a.try_begin_request(0).unwrap();
         g.try_charge_disk(20).unwrap();
         assert!(matches!(

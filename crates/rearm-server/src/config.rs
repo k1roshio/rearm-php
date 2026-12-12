@@ -173,6 +173,10 @@ pub struct Config {
     #[arg(long, env = "REARM_MAX_INFLIGHT_BYTES", default_value_t = 256 * 1024 * 1024)]
     pub max_inflight_bytes: usize,
 
+    /// Max egress RAM bytes held for buffered responses across the process.
+    #[arg(long, env = "REARM_MAX_EGRESS_BYTES", default_value_t = 256 * 1024 * 1024)]
+    pub max_egress_bytes: usize,
+
     /// Max bytes of multipart upload spool on disk across the process.
     #[arg(long, env = "REARM_MAX_UPLOAD_DISK_BYTES", default_value_t = 512 * 1024 * 1024)]
     pub max_upload_disk_bytes: usize,

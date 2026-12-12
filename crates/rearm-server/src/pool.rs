@@ -120,6 +120,8 @@ struct PoolInner {
     max_pending: usize,
     /// Wakes waiters / scale controller when free list or waiter pressure changes.
     wake: Notify,
+    /// When true, scale controller and monitor stop mutating capacity.
+    draining: std::sync::atomic::AtomicBool,
 }
 
 impl PoolInner {
@@ -642,6 +644,7 @@ impl WorkerPool {
                 max_requests: config.max_requests,
                 max_pending: config.max_pending,
                 wake: Notify::new(),
+                draining: std::sync::atomic::AtomicBool::new(false),
             }),
         };
 
@@ -666,20 +669,23 @@ impl WorkerPool {
     /// NOT kill the PHP process — a cold Laravel boot is expensive. Cancelled
     /// callers drop the oneshot; in-flight work finishes and the slot returns.
     ///
-    /// `uploads` and `req_guard` move into the PHP task so permits/files outlive
-    /// the HTTP future when the client disconnects.
+    /// `uploads` move into the PHP task; `req_guard` returns with the response so
+    /// the HTTP path can charge egress and hold permits through send/park.
+    /// On client cancel, the guard stays in the PHP task until work finishes.
     pub async fn forward(
         &self,
         request: RequestFrame,
         uploads: crate::multipart::UploadCleanup,
         req_guard: crate::admission::RequestGuard,
-    ) -> Result<ResponseFrame> {
+    ) -> Result<(ResponseFrame, crate::admission::RequestGuard)> {
         let inner = self.inner.clone();
         let (tx, rx) = oneshot::channel();
 
         tokio::spawn(async move {
-            let _uploads = uploads;
-            let _req_guard = req_guard;
+            // Drop req_guard only if not returned to HTTP; unlink uploads before
+            // releasing the guard so disk permits cover temp files.
+            let mut uploads = Some(uploads);
+            let mut req_guard = Some(req_guard);
 
             if tx.is_closed() {
                 return;
@@ -700,8 +706,12 @@ impl WorkerPool {
 
             match run_on_worker(&inner, lease.id(), request).await {
                 Ok((response, recycle)) => {
-                    // Deliver the HTTP response before any recycle restart.
-                    let _ = tx.send(Ok(response));
+                    drop(uploads.take()); // unlink while disk permit still held
+                    let guard = req_guard
+                        .take()
+                        .expect("request guard present for successful PHP response");
+                    // Deliver response + guard before recycle restart.
+                    let _ = tx.send(Ok((response, guard)));
                     if recycle {
                         let mut worker = inner.slots[lease.id()].lock().await;
                         info!(worker = lease.id(), "recycling worker after request");
@@ -714,13 +724,18 @@ impl WorkerPool {
                     let _ = tx.send(Err(err));
                 }
             }
-            // Drop(lease) returns the slot; Drop(_uploads/_req_guard) after PHP ends.
+            // Drop(lease); Drop(uploads/req_guard) if still owned (cancel/error).
         });
 
         match rx.await {
             Ok(result) => result,
             Err(_) => Err(anyhow!("client cancelled before PHP worker responded")),
         }
+    }
+
+    pub fn begin_drain(&self) {
+        self.inner.draining.store(true, Ordering::SeqCst);
+        self.inner.wake.notify_waiters();
     }
 
     pub async fn metrics(&self) -> PoolMetrics {
@@ -810,10 +825,18 @@ impl WorkerPool {
             let tick =
                 Duration::from_millis(inner.scale_up_queue.as_millis().clamp(25, 100) as u64);
             loop {
+                if inner.draining.load(Ordering::Acquire) {
+                    info!(pool = %inner.name, "scale controller stopped (draining)");
+                    return;
+                }
                 // Wake on queue pressure changes; coarse tick covers scale_up_queue delay.
                 tokio::select! {
                     _ = inner.wake.notified() => {}
                     _ = tokio::time::sleep(tick) => {}
+                }
+                if inner.draining.load(Ordering::Acquire) {
+                    info!(pool = %inner.name, "scale controller stopped (draining)");
+                    return;
                 }
                 let waiting = inner.waiters.load(Ordering::Relaxed);
                 if waiting == 0 {
@@ -842,6 +865,10 @@ impl WorkerPool {
             let mut tick = interval(Duration::from_secs(2));
             loop {
                 tick.tick().await;
+                if inner.draining.load(Ordering::Acquire) {
+                    info!(pool = %inner.name, "monitor stopped (draining)");
+                    return;
+                }
 
                 inner.scale_down_idle_workers().await;
 
@@ -900,6 +927,7 @@ impl WorkerPool {
     }
 
     pub async fn shutdown(&self) {
+        self.begin_drain();
         info!(pool = %self.inner.name, "shutting down worker pool");
         let started = self
             .inner
@@ -913,6 +941,37 @@ impl WorkerPool {
             }
             let mut worker = slot.lock().await;
             worker.shutdown().await;
+        }
+    }
+
+    /// Stop scaling then shut workers down, aborting if `deadline` elapses.
+    pub async fn shutdown_with_deadline(&self, deadline: std::time::Instant) {
+        self.begin_drain();
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match timeout(left.max(Duration::from_millis(1)), self.shutdown()).await {
+            Ok(()) => {}
+            Err(_) => {
+                warn!(
+                    pool = %self.inner.name,
+                    "pool shutdown timed out; forcing worker stop"
+                );
+                let started = self
+                    .inner
+                    .started
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                for (id, slot) in self.inner.slots.iter().enumerate() {
+                    if !started.get(id).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if let Ok(mut worker) = slot.try_lock() {
+                        worker.shutdown().await;
+                    } else {
+                        warn!(pool = %self.inner.name, worker = id, "worker lock busy during force shutdown");
+                    }
+                }
+            }
         }
     }
 
@@ -1032,13 +1091,20 @@ impl PoolSet {
         request: RequestFrame,
         uploads: crate::multipart::UploadCleanup,
         req_guard: crate::admission::RequestGuard,
-    ) -> Result<ResponseFrame> {
+    ) -> Result<(ResponseFrame, crate::admission::RequestGuard)> {
         if let Some(long) = &self.long {
             if path_matches_allowlist(path, &self.long_paths) {
                 return long.forward(request, uploads, req_guard).await;
             }
         }
         self.short.forward(request, uploads, req_guard).await
+    }
+
+    pub fn begin_drain(&self) {
+        self.short.begin_drain();
+        if let Some(long) = &self.long {
+            long.begin_drain();
+        }
     }
 
     /// Build `/__rearm/metrics` body. Set `include_workers=false` (`?workers=0`) for compact JSONL.
@@ -1198,12 +1264,25 @@ impl PoolSet {
     }
 
     pub async fn shutdown(&self) {
+        self.begin_drain();
         self.short.shutdown().await;
         if let Some(long) = &self.long {
             long.shutdown().await;
         }
         if let Some(donor) = &self.donor {
             donor.shutdown().await;
+        }
+    }
+
+    pub async fn shutdown_with_deadline(&self, deadline: std::time::Instant) {
+        self.begin_drain();
+        self.short.shutdown_with_deadline(deadline).await;
+        if let Some(long) = &self.long {
+            long.shutdown_with_deadline(deadline).await;
+        }
+        if let Some(donor) = &self.donor {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = timeout(left.max(Duration::from_millis(1)), donor.shutdown()).await;
         }
     }
 }

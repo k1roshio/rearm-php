@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
     let admission = Admission::new(
         config.max_inflight,
         config.max_inflight_bytes,
+        config.max_egress_bytes,
         config.max_upload_disk_bytes,
         config.max_connections,
     );
@@ -98,16 +99,17 @@ async fn main() -> Result<()> {
     shutdown_signal().await;
     info!("received shutdown signal");
 
-    // One shared deadline for transports then workers.
+    // One absolute deadline for transports then workers.
     let deadline = Instant::now() + drain;
     admission.begin_shutdown();
+    pools.begin_drain();
     let _ = shutdown_tx.send(());
     if let Some(ref h3) = http3 {
         h3.shutdown();
     }
 
     let h1_left = deadline.saturating_duration_since(Instant::now());
-    match tokio::time::timeout(h1_left, &mut http1_handle).await {
+    match tokio::time::timeout(h1_left.max(Duration::from_millis(1)), &mut http1_handle).await {
         Ok(Ok(())) => info!("HTTP/1.1 drained"),
         Ok(Err(err)) => warn!(error = %err, "HTTP/1.1 task join failed"),
         Err(_) => {
@@ -128,7 +130,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    pools.shutdown().await;
+    pools.shutdown_with_deadline(deadline).await;
     info!("shutdown complete");
     Ok(())
 }
