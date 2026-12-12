@@ -110,7 +110,20 @@ if [[ -n "${zombies}" ]]; then
   exit 1
 fi
 
-echo "==> metrics still ok"
-curl -sf "http://127.0.0.1:${PORT}/__rearm/metrics" | grep -q rearm-server
+echo "==> metrics still ok + warm fork proof"
+METRICS="$(curl -sf "http://127.0.0.1:${PORT}/__rearm/metrics")"
+echo "${METRICS}" | grep -q rearm-server
+python3 -c '
+import json,sys
+m=json.loads(sys.argv[1])
+ops=int(m.get("fork_ops") or 0)
+fb=int(m.get("fork_fallbacks") or 0)
+eff=bool(m.get("effective_fork_scale"))
+print(f"fork_ops={ops} fork_fallbacks={fb} effective_fork_scale={eff}")
+if not eff:
+    raise SystemExit("effective_fork_scale is false")
+if ops <= 0:
+    raise SystemExit("fork_ops must be > 0 for warm fork stress")
+' "${METRICS}"
 
 echo "FORK STRESS OK"

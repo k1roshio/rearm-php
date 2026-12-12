@@ -97,9 +97,14 @@ cargo run -p rearm-protocol --example write_fixtures
 
 # End-to-end smoke: rearm-server + echo-worker (Linux/WSL)
 ./scripts/integration-smoke.sh
+
+# Warm-fork stress + fault injection / soak (Linux/WSL, needs pcntl)
+./scripts/fork-stress.sh
+./scripts/fork-fault-soak.sh
+# or the full suite: ./scripts/_run-linux-fi.sh
 ```
 
-CI (`.github/workflows/ci.yml`) runs all three on Ubuntu.
+CI (`.github/workflows/ci.yml`) runs Rust/PHP/smoke on Ubuntu.
 
 ## License
 
