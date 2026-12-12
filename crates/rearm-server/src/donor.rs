@@ -30,6 +30,7 @@ struct ForkResponseBody {
 
 impl DonorHandle {
     /// Cold-boot one PHP process that only handles control `fork` / `shutdown`.
+    #[allow(dead_code)] // re-enabled with SCM_RIGHTS fork ownership
     pub async fn start(config: &Config) -> Result<Self> {
         tokio::fs::create_dir_all(&config.sock_dir).await?;
         let processes = Arc::new(ProcessRegistry::new(1));
@@ -56,6 +57,9 @@ impl DonorHandle {
     }
 
     /// Ask the donor to fork a child listening on `target.sock_path`.
+    ///
+    /// Unused while fork scale is disabled (bare-PID attach is unsafe).
+    #[allow(dead_code)]
     pub async fn fork_into(&self, target: &mut Worker) -> Result<()> {
         target.cleanup_sock().await?;
 
@@ -128,7 +132,9 @@ impl DonorHandle {
 
     pub async fn shutdown(&self) {
         let mut donor = self.inner.lock().await;
-        donor.shutdown().await;
+        if let Err(err) = donor.shutdown().await {
+            warn!(%err, "donor shutdown incomplete");
+        }
     }
 
     /// Snapshot for `/__rearm/metrics`: pid + liveness (+ RSS when available).
@@ -141,20 +147,11 @@ impl DonorHandle {
     }
 }
 
-/// Boot `target` via donor fork, falling back to a cold spawn.
+/// Boot `target` via cold spawn only.
+///
+/// Fork scale is disabled until durable ownership transfer (SCM_RIGHTS / donor
+/// abort protocol) lands — bare-PID attach races can orphan PHP children.
 pub async fn start_worker(target: &mut Worker, donor: &Option<DonorHandle>) -> Result<()> {
-    if let Some(donor) = donor {
-        match donor.fork_into(target).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                warn!(
-                    worker = target.id,
-                    sock = %target.sock_path.display(),
-                    error = %err,
-                    "donor fork failed; cold-starting worker"
-                );
-            }
-        }
-    }
+    let _ = donor;
     target.start().await
 }

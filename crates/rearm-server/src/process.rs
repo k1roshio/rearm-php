@@ -4,23 +4,38 @@
 //! `pidfd_send_signal` — no bare-PID kill fallback in production. Slot
 //! generation tokens make cleanup/register collision-safe.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-/// Shared gate: once draining, no new PHP process may be spawned.
+/// Shared gate: drain closes admission; in-flight start tickets are tracked.
 #[derive(Debug, Default)]
 pub struct SpawnGate {
     draining: AtomicBool,
+    in_flight: AtomicUsize,
+}
+
+/// RAII admission ticket: held across OS spawn / register / connect.
+#[derive(Debug)]
+pub struct SpawnTicket {
+    gate: Arc<SpawnGate>,
+}
+
+impl Drop for SpawnTicket {
+    fn drop(&mut self) {
+        self.gate.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl SpawnGate {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             draining: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
         })
     }
 
@@ -35,12 +50,48 @@ impl SpawnGate {
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
     }
+
+    #[allow(dead_code)]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Reserve a start. Fails if draining. Ticket must be held until start settles.
+    pub fn try_begin_start(self: &Arc<Self>) -> Option<SpawnTicket> {
+        if self.draining.load(Ordering::Acquire) {
+            return None;
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        // Re-check after increment so drain cannot miss this starter.
+        if self.draining.load(Ordering::Acquire) {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(SpawnTicket {
+            gate: Arc::clone(self),
+        })
+    }
+
+    /// Block until in-flight starts finish or `deadline` elapses.
+    pub async fn wait_inflight(&self, deadline: Instant) {
+        while self.in_flight.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= deadline {
+                warn!(
+                    in_flight = self.in_flight.load(Ordering::Acquire),
+                    "spawn gate: in-flight starts still running past drain deadline"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 /// Outcome of a force-kill attempt (signal ≠ reap).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KillOutcome {
     Empty,
+    /// SIGKILL delivered; registry entry kept until `clear_if_generation` after exit.
     Sent {
         generation: u64,
         pid: u32,
@@ -49,7 +100,12 @@ pub enum KillOutcome {
         generation: u64,
         pid: u32,
     },
-    /// Entry kept for retry (permission / identity / generation mismatch).
+    /// Caller's generation does not match the slot (do not adopt observed gen).
+    Stale {
+        observed: u64,
+        expected: u64,
+    },
+    /// Signal/permission failure; entry kept; caller keeps **its own** token.
     Kept {
         generation: u64,
         pid: u32,
@@ -212,7 +268,6 @@ impl ProcessRegistry {
     }
 
     /// Clear only if the slot still holds `generation`.
-    #[allow(dead_code)]
     pub fn clear_if_generation(&self, id: usize, generation: u64) {
         if let Some(mut slot) = self.lock(id) {
             if slot.as_ref().is_some_and(|h| h.generation() == generation) {
@@ -225,7 +280,6 @@ impl ProcessRegistry {
         self.lock(id)?.as_ref().map(|h| h.pid())
     }
 
-    #[allow(dead_code)]
     pub fn get_generation(&self, id: usize) -> Option<u64> {
         self.lock(id)?.as_ref().map(|h| h.generation())
     }
@@ -240,8 +294,11 @@ impl ProcessRegistry {
         }
     }
 
-    /// Kill by slot + generation. Mismatch → Kept (no signal). Failure keeps entry.
-    pub fn force_kill(&self, id: usize, generation: Option<u64>) -> KillOutcome {
+    /// Kill only if `generation` matches. Never a wildcard.
+    ///
+    /// `Sent` keeps the registry entry until the caller confirms exit and
+    /// calls [`clear_if_generation`]. `Gone` clears immediately.
+    pub fn force_kill_registered(&self, id: usize, generation: u64) -> KillOutcome {
         let mut slot = match self.lock(id) {
             Some(s) => s,
             None => return KillOutcome::Empty,
@@ -251,14 +308,11 @@ impl ProcessRegistry {
         };
         let gen = handle.generation();
         let pid = handle.pid();
-        if let Some(expected) = generation {
-            if expected != gen {
-                return KillOutcome::Kept {
-                    generation: gen,
-                    pid,
-                    reason: format!("generation mismatch: have {gen}, want {expected}"),
-                };
-            }
+        if generation != gen {
+            return KillOutcome::Stale {
+                observed: gen,
+                expected: generation,
+            };
         }
         match handle.kill_if_same() {
             Ok(true) => {
@@ -266,9 +320,9 @@ impl ProcessRegistry {
                     worker = id,
                     pid,
                     generation = gen,
-                    "force-killed managed worker"
+                    "SIGKILL sent to managed worker (await exit before clear)"
                 );
-                *slot = None;
+                // Keep handle/fd until reap confirmation.
                 KillOutcome::Sent {
                     generation: gen,
                     pid,
@@ -296,6 +350,15 @@ impl ProcessRegistry {
                 }
             }
         }
+    }
+
+    /// Drain coordinator only: kill whatever generation occupies the slot.
+    pub fn supervisor_kill_slot(&self, id: usize) -> KillOutcome {
+        let gen = match self.get_generation(id) {
+            Some(g) => g,
+            None => return KillOutcome::Empty,
+        };
+        self.force_kill_registered(id, gen)
     }
 }
 
@@ -410,25 +473,28 @@ mod tests {
     }
 
     #[test]
-    fn force_kill_generation_mismatch_keeps_entry() {
+    fn force_kill_generation_mismatch_is_stale() {
         let reg = ProcessRegistry::new(1);
         let pid = std::process::id();
         let gen = reg
             .register(0, pid)
             .expect("Linux CI must support pidfd_open on self");
-        match reg.force_kill(0, Some(gen.wrapping_add(99))) {
-            KillOutcome::Kept { .. } => {}
-            other => panic!("expected Kept, got {other:?}"),
+        match reg.force_kill_registered(0, gen.wrapping_add(99)) {
+            KillOutcome::Stale { observed, expected } => {
+                assert_eq!(observed, gen);
+                assert_eq!(expected, gen.wrapping_add(99));
+            }
+            other => panic!("expected Stale, got {other:?}"),
         }
         assert_eq!(reg.get_generation(0), Some(gen));
-        // Cleanup without signalling self: clear by generation.
         reg.clear_if_generation(0, gen);
     }
 
     #[test]
     fn force_kill_missing_is_empty() {
         let reg = ProcessRegistry::new(1);
-        assert_eq!(reg.force_kill(0, None), KillOutcome::Empty);
+        assert_eq!(reg.force_kill_registered(0, 1), KillOutcome::Empty);
+        assert_eq!(reg.supervisor_kill_slot(0), KillOutcome::Empty);
     }
 
     #[test]
@@ -441,8 +507,12 @@ mod tests {
     fn spawn_gate_blocks_after_drain() {
         let gate = SpawnGate::new();
         assert!(gate.may_spawn());
+        let ticket = gate.try_begin_start().expect("ticket");
+        assert_eq!(gate.in_flight(), 1);
         gate.begin_drain();
+        assert!(gate.try_begin_start().is_none());
+        drop(ticket);
+        assert_eq!(gate.in_flight(), 0);
         assert!(!gate.may_spawn());
-        assert!(gate.is_draining());
     }
 }

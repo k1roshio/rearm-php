@@ -48,6 +48,8 @@ pub struct Worker {
     spawn_gate: Arc<SpawnGate>,
     /// Generation token from the last successful registry registration.
     registration: Option<u64>,
+    /// Set when SIGKILL failed; blocks restart until supervisor clears.
+    quarantined: bool,
     pub stream: Option<WorkerStream>,
     pub requests_handled: u64,
     /// Last RSS sample from the pool monitor (avoids `/proc` on the request path).
@@ -78,6 +80,7 @@ impl Worker {
             processes,
             spawn_gate,
             registration: None,
+            quarantined: false,
             stream: None,
             requests_handled: 0,
             cached_rss_mb: None,
@@ -103,12 +106,14 @@ impl Worker {
 
     /// Spawn the PHP process and wait until the socket accepts connections.
     pub async fn start(&mut self) -> Result<()> {
-        if !self.spawn_gate.may_spawn() {
-            return Err(anyhow!("spawn refused: pool draining"));
-        }
+        let ticket = self
+            .spawn_gate
+            .try_begin_start()
+            .ok_or_else(|| anyhow!("spawn refused: pool draining"))?;
         #[cfg(not(unix))]
         {
             let _ = self.id;
+            drop(ticket);
             return Err(anyhow!(
                 "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
             ));
@@ -118,6 +123,7 @@ impl Worker {
         {
             self.cleanup_sock().await?;
             if !self.spawn_gate.may_spawn() {
+                drop(ticket);
                 return Err(anyhow!("spawn refused: pool draining"));
             }
 
@@ -155,18 +161,30 @@ impl Worker {
                 .stderr(Stdio::inherit())
                 .kill_on_drop(true);
 
+            // Final gate check immediately before OS spawn.
+            if !self.spawn_gate.may_spawn() {
+                drop(ticket);
+                return Err(anyhow!("spawn refused: pool draining"));
+            }
+
             info!(
                 worker = self.id,
                 sock = %self.sock_path.display(),
                 "spawning PHP worker"
             );
-            let child = cmd.spawn().with_context(|| {
-                format!(
-                    "spawn {} {}",
-                    self.php_bin.display(),
-                    self.worker_script.display()
-                )
-            })?;
+            let child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    drop(ticket);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "spawn {} {}",
+                            self.php_bin.display(),
+                            self.worker_script.display()
+                        )
+                    });
+                }
+            };
             self.child = Some(child);
             self.forked_pid = None;
             self.cached_rss_mb = None;
@@ -174,14 +192,22 @@ impl Worker {
             self.stream = None;
             // Register before connect retry so force-kill can find the child.
             if let Err(err) = self.publish_process() {
-                self.force_kill();
+                // Own Child only — no registry token yet / register failed.
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.start_kill();
+                }
+                drop(ticket);
                 return Err(err);
             }
 
             match self.connect_with_retry(Duration::from_secs(10)).await {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    drop(ticket);
+                    Ok(())
+                }
                 Err(err) => {
-                    self.force_kill();
+                    let _ = self.force_kill_and_reap().await;
+                    drop(ticket);
                     Err(err)
                 }
             }
@@ -189,6 +215,7 @@ impl Worker {
     }
 
     /// Adopt a PHP process created by the donor via `pcntl_fork`.
+    #[allow(dead_code)] // re-enabled with SCM_RIGHTS fork ownership
     pub async fn attach_forked(&mut self, pid: u32) -> Result<()> {
         if !self.spawn_gate.may_spawn() {
             return Err(anyhow!("attach refused: pool draining"));
@@ -220,7 +247,7 @@ impl Worker {
                     Ok(())
                 }
                 Err(err) => {
-                    self.force_kill();
+                    let _ = self.force_kill_and_reap().await;
                     Err(err)
                 }
             }
@@ -334,32 +361,54 @@ impl Worker {
         Ok(response)
     }
 
-    /// Sync kill for cancellation paths. Clears stream and child handle.
+    /// Sync signal path used when registration is known. Prefer
+    /// [`force_kill_and_reap`] so the slot is not reused before exit.
     pub fn force_kill(&mut self) {
         self.stream = None;
+        self.forked_pid = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
-        self.forked_pid = None;
-        let gen = self.registration.take();
-        match self.processes.force_kill(self.id, gen) {
-            KillOutcome::Kept {
-                generation,
-                pid,
-                reason,
-            } => {
-                // Restore token so a later retry can target the same entry.
-                self.registration = Some(generation);
+        let Some(gen) = self.registration else {
+            // No token → do not touch the registry (avoids wildcard kill).
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&self.sock_path);
+            }
+            return;
+        };
+        match self.processes.force_kill_registered(self.id, gen) {
+            KillOutcome::Kept { reason, pid, .. } => {
+                // Keep **our** token; never adopt an observed foreign generation.
+                self.registration = Some(gen);
+                self.quarantined = true;
                 warn!(
                     worker = self.id,
                     pid,
-                    generation,
+                    generation = gen,
                     %reason,
-                    "registry force-kill incomplete; keeping registration"
+                    "registry force-kill incomplete; quarantined"
                 );
-                return;
             }
-            KillOutcome::Empty | KillOutcome::Sent { .. } | KillOutcome::Gone { .. } => {}
+            KillOutcome::Stale { observed, expected } => {
+                warn!(
+                    worker = self.id,
+                    observed, expected, "stale generation on force-kill; dropping local token"
+                );
+                self.registration = None;
+                self.quarantined = false;
+            }
+            KillOutcome::Sent { .. } | KillOutcome::Gone { .. } | KillOutcome::Empty => {
+                // Sent keeps registry until reap; Gone/Empty already cleared.
+                if matches!(
+                    self.processes.get_generation(self.id),
+                    Some(g) if g == gen
+                ) {
+                    self.registration = Some(gen);
+                } else {
+                    self.registration = None;
+                }
+            }
         }
         #[cfg(unix)]
         {
@@ -367,22 +416,78 @@ impl Worker {
         }
     }
 
+    /// Signal (if needed) and wait for process exit before clearing registration.
+    pub async fn force_kill_and_reap(&mut self) -> Result<()> {
+        self.force_kill();
+        let Some(gen) = self.registration else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while self.processes.is_alive(self.id, gen) {
+            if tokio::time::Instant::now() >= deadline {
+                warn!(
+                    worker = self.id,
+                    generation = gen,
+                    "reap deadline exceeded; leaving quarantine registration"
+                );
+                return Err(anyhow!(
+                    "worker {} generation {gen} unreaped after SIGKILL",
+                    self.id
+                ));
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = timeout(Duration::from_secs(1), child.wait()).await;
+        }
+        self.processes.clear_if_generation(self.id, gen);
+        self.registration = None;
+        self.quarantined = false;
+        Ok(())
+    }
+
     /// Graceful control frame on the **existing** stream only — never spawn.
-    pub async fn shutdown(&mut self) {
+    ///
+    /// Writes shutdown, waits a grace window for voluntary exit, then SIGKILL
+    /// and reap. Returns Err when the process remains unreaped (quarantine).
+    pub async fn shutdown(&mut self) -> Result<()> {
         if let Some(stream) = self.stream.as_mut() {
             let frame = RequestFrame::shutdown();
             let _ = timeout(Duration::from_millis(200), write_frame(stream, &frame)).await;
         }
-        self.force_kill();
+        // Grace window so PHP can finish control-frame cleanup before SIGKILL.
+        let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        while self.is_alive() && tokio::time::Instant::now() < grace_deadline {
+            sleep(Duration::from_millis(20)).await;
+        }
+        if self.is_alive() {
+            self.force_kill_and_reap().await?;
+        } else if let Some(gen) = self.registration.take() {
+            self.processes.clear_if_generation(self.id, gen);
+            self.child = None;
+            self.forked_pid = None;
+            self.stream = None;
+            self.quarantined = false;
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&self.sock_path);
+            }
+        }
         info!(worker = self.id, "worker shut down");
+        Ok(())
     }
 
     /// Force restart: shutdown then start (start respects spawn gate).
     #[allow(dead_code)] // supervisor path uses pool::restart_worker
     pub async fn restart(&mut self) -> Result<()> {
         warn!(worker = self.id, "restarting worker");
-        self.shutdown().await;
+        self.shutdown().await?;
         self.start().await
+    }
+
+    /// True when a failed kill left a registration that blocks restart.
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantined
     }
 
     /// True when the OS process has exited / is unregistered.

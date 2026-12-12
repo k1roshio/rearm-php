@@ -492,7 +492,9 @@ impl PoolInner {
         for id in victims {
             {
                 let mut worker = self.slots[id].lock().await;
-                worker.shutdown().await;
+                if let Err(err) = worker.shutdown().await {
+                    warn!(worker = id, %err, "scale_down shutdown incomplete");
+                }
             }
             {
                 let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
@@ -751,6 +753,10 @@ impl WorkerPool {
         self.inner.wake.notify_waiters();
     }
 
+    async fn wait_inflight_starts(&self, deadline: std::time::Instant) {
+        self.inner.spawn_gate.wait_inflight(deadline).await;
+    }
+
     pub async fn metrics(&self) -> PoolMetrics {
         let inner = &self.inner;
         let started_flags = inner
@@ -957,13 +963,16 @@ impl WorkerPool {
                 continue;
             }
             let mut worker = slot.lock().await;
-            worker.shutdown().await;
+            if let Err(err) = worker.shutdown().await {
+                warn!(worker = id, %err, "worker shutdown incomplete");
+            }
         }
     }
 
     /// Stop scaling then shut workers down, aborting if `deadline` elapses.
     pub async fn shutdown_with_deadline(&self, deadline: std::time::Instant) {
         self.begin_drain();
+        self.wait_inflight_starts(deadline).await;
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match timeout(left.max(Duration::from_millis(1)), self.shutdown()).await {
             Ok(()) => {}
@@ -978,7 +987,7 @@ impl WorkerPool {
                     if let Ok(mut worker) = slot.try_lock() {
                         worker.force_kill();
                     } else {
-                        match self.inner.processes.force_kill(id, None) {
+                        match self.inner.processes.supervisor_kill_slot(id) {
                             crate::process::KillOutcome::Sent { pid, .. }
                             | crate::process::KillOutcome::Gone { pid, .. } => warn!(
                                 pool = %self.inner.name,
@@ -993,7 +1002,8 @@ impl WorkerPool {
                                 %reason,
                                 "force-kill via process registry incomplete"
                             ),
-                            crate::process::KillOutcome::Empty => {}
+                            crate::process::KillOutcome::Stale { .. }
+                            | crate::process::KillOutcome::Empty => {}
                         }
                     }
                 }
@@ -1041,18 +1051,15 @@ pub struct PoolSet {
 
 impl PoolSet {
     pub async fn start(config: &Config) -> Result<Self> {
-        let donor = if config.fork_scale {
-            match DonorHandle::start(config).await {
-                Ok(d) => Some(d),
-                Err(err) => {
-                    warn!(error = %err, "PHP donor failed to start; using cold spawn only");
-                    None
-                }
-            }
+        // Fork scale is disabled until SCM_RIGHTS / donor abort ownership lands.
+        if config.fork_scale {
+            warn!(
+                "REARM_FORK_SCALE=true ignored: unsafe bare-PID fork attach disabled; using cold spawn"
+            );
         } else {
-            info!("fork scale-up disabled (REARM_FORK_SCALE=false)");
-            None
-        };
+            info!("fork scale-up disabled (cold spawn only)");
+        }
+        let donor: Option<DonorHandle> = None;
 
         let paths = config.long_paths_list();
         if paths.is_empty() {
@@ -1331,7 +1338,13 @@ async fn restart_worker(
     donor: &Option<DonorHandle>,
     spawn_gate: &SpawnGate,
 ) -> Result<()> {
-    worker.shutdown().await;
+    worker.shutdown().await?;
+    if worker.is_quarantined() {
+        return Err(anyhow!(
+            "worker {} quarantined after incomplete kill; refusing restart",
+            worker.id
+        ));
+    }
     // Re-check after shutdown — gate is the only spawn authorization.
     if !spawn_gate.may_spawn() {
         return Err(anyhow!("pool draining; refusing worker start"));

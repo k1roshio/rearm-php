@@ -131,9 +131,11 @@ pub struct Config {
     #[arg(long, env = "REARM_DEFER_CHUNK_MS", default_value_t = 250)]
     pub defer_chunk_ms: u64,
 
-    /// Scale-up via pcntl_fork from a shared warm PHP donor (CoW). Falls back
-    /// to cold spawn when disabled or fork fails.
-    #[arg(long, env = "REARM_FORK_SCALE", default_value_t = true)]
+    /// Scale-up via pcntl_fork from a shared warm PHP donor (CoW).
+    ///
+    /// Currently ignored (forced off): fork attach lacks durable pidfd/SCM_RIGHTS
+    /// ownership and can orphan children on drain/timeout. Cold spawn only.
+    #[arg(long, env = "REARM_FORK_SCALE", default_value_t = false)]
     pub fork_scale: bool,
 
     /// Optional bearer/query token for `GET /__rearm/metrics`.
