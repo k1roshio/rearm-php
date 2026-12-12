@@ -44,6 +44,8 @@ pub struct Worker {
     pub forked_pid: Option<u32>,
     pub stream: Option<WorkerStream>,
     pub requests_handled: u64,
+    /// Last RSS sample from the pool monitor (avoids `/proc` on the request path).
+    pub cached_rss_mb: Option<u64>,
 }
 
 impl Worker {
@@ -66,6 +68,7 @@ impl Worker {
             forked_pid: None,
             stream: None,
             requests_handled: 0,
+            cached_rss_mb: None,
         }
     }
 
@@ -319,6 +322,9 @@ impl Worker {
             #[cfg(unix)]
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
+                // Reap to avoid zombies (forked children have no Child handle).
+                let mut status = 0;
+                let _ = libc::waitpid(pid as i32, &mut status, libc::WNOHANG);
             }
             #[cfg(not(unix))]
             let _ = pid;
@@ -354,6 +360,24 @@ impl Worker {
         if let Some(child) = self.child.as_mut() {
             return matches!(child.try_wait(), Ok(Some(_)));
         }
+        #[cfg(unix)]
+        if let Some(pid) = self.forked_pid {
+            // waitpid distinguishes zombies from live processes (kill(pid,0) cannot).
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+            if waited == pid as i32 {
+                self.forked_pid = None;
+                self.stream = None;
+                return true;
+            }
+            if waited < 0 {
+                // ECHILD / gone
+                self.forked_pid = None;
+                self.stream = None;
+                return true;
+            }
+            return false;
+        }
         !self.is_alive()
     }
 
@@ -382,12 +406,26 @@ impl Worker {
         rss_mb_from_sysinfo(pid)
     }
 
+    /// Refresh the cached RSS sample (call from the background monitor only).
+    pub fn refresh_rss_cache(&mut self) {
+        self.cached_rss_mb = self.rss_mb();
+    }
+
     pub fn needs_recycle(&self, memory_limit_mb: u64, max_requests: u64) -> bool {
-        if max_requests > 0 && self.requests_handled >= max_requests {
-            return true;
+        if max_requests > 0 {
+            // Small per-slot jitter so workers do not all recycle on the same request.
+            let jitter = if max_requests > 10 {
+                (self.id as u64) % (max_requests / 10).max(1)
+            } else {
+                0
+            };
+            let threshold = max_requests.saturating_sub(jitter).max(1);
+            if self.requests_handled >= threshold {
+                return true;
+            }
         }
         if memory_limit_mb > 0 {
-            if let Some(rss) = self.rss_mb() {
+            if let Some(rss) = self.cached_rss_mb {
                 if rss >= memory_limit_mb {
                     return true;
                 }

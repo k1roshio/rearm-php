@@ -16,7 +16,9 @@ use crate::pool::PoolSet;
 use anyhow::Result;
 use clap::Parser;
 use std::sync::Arc;
-use tracing::{error, info};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -49,6 +51,9 @@ async fn main() -> Result<()> {
         config: Arc::new(config.clone()),
     };
 
+    // Fail-fast: do not leave PHP workers running without an HTTP listener.
+    let http1_listener = http1::bind(config.listen).await?;
+
     let http3_handle = http3::maybe_serve(
         config.http3,
         config.http3_listen,
@@ -58,18 +63,32 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    let listen = config.listen;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let serve_state = state.clone();
-    let http1_handle = tokio::spawn(async move {
-        if let Err(err) = http1::serve(listen, serve_state).await {
+    let mut http1_handle = tokio::spawn(async move {
+        if let Err(err) = http1::serve_listener_graceful(http1_listener, serve_state, shutdown_rx)
+            .await
+        {
             error!(error = %err, "HTTP/1.1 server exited");
         }
     });
 
     shutdown_signal().await;
     info!("received shutdown signal");
+    let _ = shutdown_tx.send(());
+
+    // Drain in-flight HTTP/1 requests briefly before shutting down workers.
+    let drain = Duration::from_secs(5);
+    match tokio::time::timeout(drain, &mut http1_handle).await {
+        Ok(Ok(())) => info!("HTTP/1.1 drained"),
+        Ok(Err(err)) => warn!(error = %err, "HTTP/1.1 task join failed"),
+        Err(_) => {
+            warn!("HTTP/1.1 drain timed out after {drain:?}; aborting");
+            http1_handle.abort();
+        }
+    }
+
     pools.shutdown().await;
-    http1_handle.abort();
     if let Some(handle) = http3_handle {
         handle.abort();
     }

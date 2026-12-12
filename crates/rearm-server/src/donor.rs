@@ -7,7 +7,9 @@ use rearm_protocol::RequestFrame;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::time::timeout;
 use tracing::{info, warn};
 
 /// Process-wide donor used by every WorkerPool (short and long).
@@ -72,7 +74,16 @@ impl DonorHandle {
 
         let response = {
             let mut donor = self.inner.lock().await;
-            donor.handle(&frame).await.context("donor fork control")?
+            // Bound donor control so a hung fork cannot block all scale-up forever.
+            match timeout(Duration::from_secs(10), donor.handle(&frame)).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(err)) => return Err(err).context("donor fork control"),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "donor fork timed out after 10s (falling back to cold spawn)"
+                    ));
+                }
+            }
         };
 
         if response.status != 200 {

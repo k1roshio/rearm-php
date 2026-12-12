@@ -60,6 +60,13 @@ final class RearmServer
         'defer_max_ms' => 'REARM_DEFER_MAX_MS',
         'defer_chunk_ms' => 'REARM_DEFER_CHUNK_MS',
         'fork_scale' => 'REARM_FORK_SCALE',
+        'metrics_token' => 'REARM_METRICS_TOKEN',
+        'max_body_bytes' => 'REARM_MAX_BODY_BYTES',
+        'max_pending' => 'REARM_MAX_PENDING',
+        'multipart_max_parts' => 'REARM_MULTIPART_MAX_PARTS',
+        'multipart_max_field_bytes' => 'REARM_MULTIPART_MAX_FIELD_BYTES',
+        'multipart_max_file_bytes' => 'REARM_MULTIPART_MAX_FILE_BYTES',
+        'multipart_max_total_bytes' => 'REARM_MULTIPART_MAX_TOTAL_BYTES',
     ];
 
     /**

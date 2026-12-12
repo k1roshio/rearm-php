@@ -158,9 +158,20 @@ where
     T: h3::quic::RecvStream + h3::quic::SendStream<Bytes>,
 {
     let (parts, _) = req.into_parts();
+    let max_body = state.config.max_body_bytes.max(1);
     let mut body_bytes = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await.context("recv h3 body")? {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
+        if body_bytes.len().saturating_add(bytes.len()) > max_body {
+            // Stop accepting more data; surface as 413 via the shared handler path
+            // by building a truncated request is wrong — return a direct 413.
+            let response = Response::builder()
+                .status(axum::http::StatusCode::PAYLOAD_TOO_LARGE)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Body::from("Payload Too Large"))
+                .context("build 413 response")?;
+            return send_h3_response(&mut stream, response).await;
+        }
         body_bytes.extend_from_slice(&bytes);
     }
 

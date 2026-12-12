@@ -50,6 +50,9 @@ fi
 mkdir -p "${WORKDIR}/app/public" "${WORKDIR}/uploads" "${WORKDIR}/socks"
 # Minimal public dir so static-file lookups do not explode.
 echo "ok" >"${WORKDIR}/app/public/index.html"
+# Must never be served as static source.
+printf '%s\n' '<?php echo "LEAK";' >"${WORKDIR}/app/public/leak.php"
+printf '%s\n' 'DB_PASSWORD=secret' >"${WORKDIR}/app/public/.env"
 
 export REARM_HTTP_ADDR="127.0.0.1:${PORT}"
 export REARM_HTTP3=false
@@ -103,6 +106,21 @@ if ! echo "${metrics}" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"rearm-serv
   exit 1
 fi
 
+echo "==> static deny: /leak.php must not return PHP source"
+leak_code="$(curl -s -o "${WORKDIR}/leak.out" -w "%{http_code}" "http://127.0.0.1:${PORT}/leak.php" || true)"
+if grep -q 'LEAK\|<?php' "${WORKDIR}/leak.out" 2>/dev/null; then
+  echo "PHP source leaked via /leak.php (HTTP ${leak_code})" >&2
+  cat "${WORKDIR}/leak.out" >&2 || true
+  exit 1
+fi
+
+echo "==> static deny: /.env must not be served"
+env_body="$(curl -s "http://127.0.0.1:${PORT}/.env" || true)"
+if echo "${env_body}" | grep -q 'DB_PASSWORD'; then
+  echo ".env contents leaked" >&2
+  exit 1
+fi
+
 echo "==> GET /ping (echo-worker)"
 pong="$(curl -sf "http://127.0.0.1:${PORT}/ping")" || {
   echo "ping request failed" >&2
@@ -116,5 +134,13 @@ fi
 echo "${pong}" | grep -Eq '"method"[[:space:]]*:[[:space:]]*"GET"'
 # PHP json_encode may escape slashes as \/
 echo "${pong}" | grep -Eq '"uri"[[:space:]]*:[[:space:]]*"\\?/ping"'
+
+echo "==> static asset still served"
+static_body="$(curl -sf "http://127.0.0.1:${PORT}/index.html")" || {
+  echo "index.html static serve failed" >&2
+  cat "${LOG}" >&2 || true
+  exit 1
+}
+echo "${static_body}" | grep -q "ok"
 
 echo "SMOKE OK"

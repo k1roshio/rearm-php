@@ -135,11 +135,49 @@ pub struct Config {
     /// to cold spawn when disabled or fork fails.
     #[arg(long, env = "REARM_FORK_SCALE", default_value_t = true)]
     pub fork_scale: bool,
+
+    /// Optional bearer/query token for `GET /__rearm/metrics`.
+    /// Empty (default) leaves metrics open for local smoke; set in production.
+    #[arg(long, env = "REARM_METRICS_TOKEN", default_value = "")]
+    pub metrics_token: String,
+
+    /// Max HTTP request body bytes (non-multipart and HTTP/3 recv cap).
+    #[arg(long, env = "REARM_MAX_BODY_BYTES", default_value_t = 64 * 1024 * 1024)]
+    pub max_body_bytes: usize,
+
+    /// Max pending requests waiting for a PHP worker (per pool). 0 = unlimited.
+    #[arg(long, env = "REARM_MAX_PENDING", default_value_t = 1024)]
+    pub max_pending: usize,
+
+    /// Multipart: max number of parts.
+    #[arg(long, env = "REARM_MULTIPART_MAX_PARTS", default_value_t = 128)]
+    pub multipart_max_parts: usize,
+
+    /// Multipart: max bytes per text field.
+    #[arg(long, env = "REARM_MULTIPART_MAX_FIELD_BYTES", default_value_t = 1024 * 1024)]
+    pub multipart_max_field_bytes: u64,
+
+    /// Multipart: max bytes per uploaded file.
+    #[arg(long, env = "REARM_MULTIPART_MAX_FILE_BYTES", default_value_t = 64 * 1024 * 1024)]
+    pub multipart_max_file_bytes: u64,
+
+    /// Multipart: max total bytes across all parts.
+    #[arg(long, env = "REARM_MULTIPART_MAX_TOTAL_BYTES", default_value_t = 64 * 1024 * 1024)]
+    pub multipart_max_total_bytes: u64,
 }
 
 impl Config {
     pub fn public_dir(&self) -> PathBuf {
         self.app_root.join("public")
+    }
+
+    pub fn multipart_limits(&self) -> crate::multipart::MultipartLimits {
+        crate::multipart::MultipartLimits {
+            max_parts: self.multipart_max_parts.max(1),
+            max_field_bytes: self.multipart_max_field_bytes.max(1),
+            max_file_bytes: self.multipart_max_file_bytes.max(1),
+            max_total_bytes: self.multipart_max_total_bytes.max(1),
+        }
     }
 
     /// Effective minimum warm workers (at least 1).

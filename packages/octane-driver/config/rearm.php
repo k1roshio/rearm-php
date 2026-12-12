@@ -54,6 +54,13 @@ return [
         'memory_limit_mb' => env('REARM_MEMORY_LIMIT_MB', 512),
         'max_requests' => env('REARM_MAX_REQUESTS', 0),
         'fork_scale' => env('REARM_FORK_SCALE', true),
+        'metrics_token' => env('REARM_METRICS_TOKEN', ''),
+        'max_body_bytes' => env('REARM_MAX_BODY_BYTES', 64 * 1024 * 1024),
+        'max_pending' => env('REARM_MAX_PENDING', 1024),
+        'multipart_max_parts' => env('REARM_MULTIPART_MAX_PARTS', 128),
+        'multipart_max_field_bytes' => env('REARM_MULTIPART_MAX_FIELD_BYTES', 1024 * 1024),
+        'multipart_max_file_bytes' => env('REARM_MULTIPART_MAX_FILE_BYTES', 64 * 1024 * 1024),
+        'multipart_max_total_bytes' => env('REARM_MULTIPART_MAX_TOTAL_BYTES', 64 * 1024 * 1024),
 
         /*
         | Paths / runtime.

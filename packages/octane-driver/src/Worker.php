@@ -188,9 +188,10 @@ final class Worker
         $this->unlinkSocket();
 
         $dir = dirname($this->socketPath);
-        if (! is_dir($dir) && ! mkdir($dir, 0775, true) && ! is_dir($dir)) {
+        if (! is_dir($dir) && ! mkdir($dir, 0700, true) && ! is_dir($dir)) {
             throw new RuntimeException("Unable to create socket directory: {$dir}");
         }
+        @chmod($dir, 0700);
 
         $server = @stream_socket_server(
             'unix://'.$this->socketPath,
@@ -202,7 +203,8 @@ final class Worker
             throw new RuntimeException("Failed to listen on {$this->socketPath}: [{$errno}] {$errstr}");
         }
 
-        chmod($this->socketPath, 0666);
+        // Owner-only: rearm-server and the worker must share the same UID.
+        chmod($this->socketPath, 0600);
 
         return $server;
     }
@@ -740,12 +742,19 @@ final class Worker
         $path = $parts['path'] ?? '/';
 
         [$remoteIp, $remotePort] = $this->splitRemoteAddr($remoteAddr);
+        $trustForwarded = $this->isTrustedProxy($remoteIp);
+
+        $scheme = strtolower((string) ($headers['x-rearm-scheme'] ?? 'http'));
+        $protocol = (string) ($headers['x-rearm-protocol'] ?? 'HTTP/1.1');
+        if ($protocol === '') {
+            $protocol = 'HTTP/1.1';
+        }
 
         $server = [
             'REQUEST_METHOD' => $method,
             'REQUEST_URI' => $uri,
             'QUERY_STRING' => $query,
-            'SERVER_PROTOCOL' => 'HTTP/1.1',
+            'SERVER_PROTOCOL' => $protocol,
             'SERVER_SOFTWARE' => 'Rearm',
             'SCRIPT_NAME' => '/index.php',
             'SCRIPT_FILENAME' => $this->appRoot.DIRECTORY_SEPARATOR.'public'.DIRECTORY_SEPARATOR.'index.php',
@@ -753,14 +762,18 @@ final class Worker
             'REMOTE_ADDR' => $remoteIp,
             'REMOTE_PORT' => $remotePort,
             'SERVER_ADDR' => '127.0.0.1',
-            'SERVER_PORT' => '80',
-            'HTTPS' => 'off',
+            'SERVER_PORT' => $scheme === 'https' ? '443' : '80',
+            'HTTPS' => $scheme === 'https' ? 'on' : 'off',
             'PATH_INFO' => '',
             'PHP_SELF' => '/index.php'.$path,
         ];
 
         foreach ($headers as $name => $value) {
             $upper = strtoupper(str_replace('-', '_', $name));
+            // Internal transport hints are not client HTTP_* headers.
+            if (str_starts_with($upper, 'X_REARM_')) {
+                continue;
+            }
             $server['HTTP_'.$upper] = $value;
 
             if ($upper === 'CONTENT_TYPE') {
@@ -771,7 +784,11 @@ final class Worker
             }
             if ($upper === 'HOST') {
                 $host = $value;
-                if (str_contains($host, ':')) {
+                if (str_starts_with($host, '[') && str_contains($host, ']:')) {
+                    $pos = strrpos($host, ']:');
+                    $server['SERVER_NAME'] = substr($host, 0, $pos + 1);
+                    $server['SERVER_PORT'] = substr($host, $pos + 2);
+                } elseif (substr_count($host, ':') === 1) {
                     [$h, $p] = explode(':', $host, 2);
                     $server['SERVER_NAME'] = $h;
                     $server['SERVER_PORT'] = $p;
@@ -779,12 +796,38 @@ final class Worker
                     $server['SERVER_NAME'] = $host;
                 }
             }
-            if ($upper === 'X_FORWARDED_PROTO' && strtolower($value) === 'https') {
+            if ($trustForwarded && $upper === 'X_FORWARDED_PROTO' && strtolower($value) === 'https') {
                 $server['HTTPS'] = 'on';
+                if (($server['SERVER_PORT'] ?? '') === '80') {
+                    $server['SERVER_PORT'] = '443';
+                }
             }
         }
 
         return $server;
+    }
+
+    /**
+     * Whether {@see $remoteIp} may supply X-Forwarded-* (REARM_TRUSTED_PROXIES).
+     * Default: loopback only. Use "*" to trust all (not recommended).
+     */
+    private function isTrustedProxy(string $remoteIp): bool
+    {
+        $raw = getenv('REARM_TRUSTED_PROXIES');
+        if ($raw === false || $raw === '') {
+            return in_array($remoteIp, ['127.0.0.1', '::1'], true);
+        }
+        if (trim($raw) === '*') {
+            return true;
+        }
+
+        foreach (explode(',', $raw) as $entry) {
+            if (trim($entry) === $remoteIp) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

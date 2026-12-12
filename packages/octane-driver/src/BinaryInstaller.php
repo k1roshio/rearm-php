@@ -103,6 +103,10 @@ final class BinaryInstaller
 
         try {
             $this->download($url, $tmpTarGz);
+            $expected = $this->resolveExpectedSha256($release, $assetName, $assets);
+            if ($expected !== null) {
+                $this->assertFileSha256($tmpTarGz, $expected);
+            }
             $this->extractBinary($tmpTarGz, $destination);
         } finally {
             @unlink($tmpTarGz);
@@ -165,6 +169,104 @@ final class BinaryInstaller
         $data = $this->httpGet($url, accept: 'application/octet-stream');
         if (file_put_contents($destination, $data) === false) {
             throw new RuntimeException("Failed writing download to {$destination}");
+        }
+    }
+
+    /**
+     * Resolve SHA-256 for {@see $assetName} from release assets (`*.sha256` or `checksums.txt`).
+     *
+     * @param  array<string, mixed>  $release
+     * @param  list<mixed>  $assets
+     */
+    public function resolveExpectedSha256(array $release, string $assetName, array $assets): ?string
+    {
+        foreach ($assets as $item) {
+            if (! is_array($item)) {
+                continue;
+            }
+            $name = (string) ($item['name'] ?? '');
+            $url = (string) ($item['browser_download_url'] ?? '');
+            if ($name === $assetName.'.sha256' && $url !== '') {
+                return $this->parseSha256Text($this->httpGet($url, accept: 'text/plain'));
+            }
+        }
+
+        foreach ($assets as $item) {
+            if (! is_array($item)) {
+                continue;
+            }
+            $name = (string) ($item['name'] ?? '');
+            $url = (string) ($item['browser_download_url'] ?? '');
+            if (! in_array($name, ['checksums.txt', 'SHA256SUMS', 'sha256sums.txt'], true) || $url === '') {
+                continue;
+            }
+            $text = $this->httpGet($url, accept: 'text/plain');
+            $parsed = $this->parseChecksumsFile($text, $assetName);
+            if ($parsed !== null) {
+                return $parsed;
+            }
+        }
+
+        // GitHub may expose digest on the asset itself (sha256:...).
+        foreach ($assets as $item) {
+            if (! is_array($item) || ($item['name'] ?? '') !== $assetName) {
+                continue;
+            }
+            $digest = (string) ($item['digest'] ?? '');
+            if (str_starts_with($digest, 'sha256:')) {
+                return strtolower(substr($digest, strlen('sha256:')));
+            }
+        }
+
+        unset($release);
+
+        return null;
+    }
+
+    public function parseSha256Text(string $text): string
+    {
+        $text = trim($text);
+        if (preg_match('/\b([a-fA-F0-9]{64})\b/', $text, $m) !== 1) {
+            throw new RuntimeException('Invalid SHA-256 checksum text.');
+        }
+
+        return strtolower($m[1]);
+    }
+
+    public function parseChecksumsFile(string $text, string $assetName): ?string
+    {
+        foreach (preg_split('/\R/', $text) ?: [] as $line) {
+            $line = trim($line);
+            if ($line === '' || str_starts_with($line, '#')) {
+                continue;
+            }
+            if (preg_match('/^([a-fA-F0-9]{64})\s+\*?(\S+)$/', $line, $m) !== 1) {
+                continue;
+            }
+            if (basename($m[2]) === $assetName || $m[2] === $assetName) {
+                return strtolower($m[1]);
+            }
+        }
+
+        return null;
+    }
+
+    public function assertFileSha256(string $path, string $expectedHex): void
+    {
+        $expectedHex = strtolower(trim($expectedHex));
+        if (preg_match('/^[a-f0-9]{64}$/', $expectedHex) !== 1) {
+            throw new RuntimeException('Expected SHA-256 must be 64 hex chars.');
+        }
+
+        $actual = hash_file('sha256', $path);
+        if ($actual === false) {
+            throw new RuntimeException("Failed hashing download: {$path}");
+        }
+
+        if (! hash_equals($expectedHex, strtolower($actual))) {
+            throw new RuntimeException(
+                "SHA-256 mismatch for downloaded binary (expected {$expectedHex}, got {$actual})."
+            );
         }
     }
 

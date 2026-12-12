@@ -51,6 +51,33 @@ struct WaitEntry {
     tx: oneshot::Sender<usize>,
 }
 
+/// RAII lease: always returns the worker slot to the pool unless disarmed.
+struct WorkerLease {
+    id: Option<usize>,
+    inner: Arc<PoolInner>,
+}
+
+impl WorkerLease {
+    fn new(id: usize, inner: Arc<PoolInner>) -> Self {
+        Self {
+            id: Some(id),
+            inner,
+        }
+    }
+
+    fn id(&self) -> usize {
+        self.id.expect("WorkerLease used after drop")
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.inner.release(id);
+        }
+    }
+}
+
 struct PoolInner {
     /// Socket / log name (`worker` or `long`).
     name: String,
@@ -84,6 +111,8 @@ struct PoolInner {
     scale_down_batch: usize,
     memory_limit_mb: u64,
     max_requests: u64,
+    /// Max waiters in `wait_q` (0 = unlimited).
+    max_pending: usize,
 }
 
 impl PoolInner {
@@ -325,6 +354,10 @@ impl PoolInner {
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         {
             let mut q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
+            q.retain(|e| e.alive.load(Ordering::Relaxed));
+            if self.max_pending > 0 && q.len() >= self.max_pending {
+                return Err(anyhow!("too many pending requests (queue full)"));
+            }
             q.push_back(WaitEntry {
                 alive: Arc::clone(&alive),
                 tx,
@@ -342,7 +375,16 @@ impl PoolInner {
         loop {
             if cancelled() {
                 alive.store(false, Ordering::Relaxed);
-                self.prune_dead_waiters();
+                // Handoff may have won the race after we marked dead but before
+                // the oneshot receiver was dropped — reclaim the slot.
+                match rx.try_recv() {
+                    Ok(id) => {
+                        self.release(id);
+                    }
+                    Err(_) => {
+                        self.prune_dead_waiters();
+                    }
+                }
                 return Ok(None);
             }
 
@@ -537,11 +579,11 @@ impl WorkerPool {
                         pool = sock_prefix,
                         worker = id,
                         error = %err,
-                        "initial worker start failed; will retry on first request"
+                        "initial worker start failed; monitor will recover"
                     );
-                    started[id] = true;
-                    idle_since[id] = Some(Instant::now());
-                    free.push_back(id);
+                    // Do not park a dead slot as idle/ready.
+                    started[id] = false;
+                    idle_since[id] = None;
                 }
                 Err(err) => {
                     error!(pool = sock_prefix, %err, "initial worker join failed");
@@ -589,6 +631,7 @@ impl WorkerPool {
                 scale_down_batch: config.scale_down_batch.max(1),
                 memory_limit_mb: config.memory_limit_mb,
                 max_requests: config.max_requests,
+                max_pending: config.max_pending,
             }),
         };
 
@@ -619,14 +662,28 @@ impl WorkerPool {
                 }
             };
 
+            let lease = WorkerLease::new(id, inner.clone());
             if tx.is_closed() {
-                inner.release(id);
-                return;
+                return; // Drop(lease) releases
             }
 
-            let result = run_on_worker(&inner, id, request).await;
-            inner.release(id);
-            let _ = tx.send(result);
+            match run_on_worker(&inner, lease.id(), request).await {
+                Ok((response, recycle)) => {
+                    // Deliver the HTTP response before any recycle restart.
+                    let _ = tx.send(Ok(response));
+                    if recycle {
+                        let mut worker = inner.slots[lease.id()].lock().await;
+                        info!(worker = lease.id(), "recycling worker after request");
+                        if let Err(err) = restart_worker(&mut worker, &inner.donor).await {
+                            error!(worker = lease.id(), %err, "failed to recycle worker");
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                }
+            }
+            // Drop(lease) returns the slot to the pool.
         });
 
         match rx.await {
@@ -724,6 +781,19 @@ impl WorkerPool {
 
                 inner.scale_down_idle_workers().await;
 
+                // Recover warm capacity after failed initial boots.
+                if inner.started_count() < inner.min_workers {
+                    let want = inner
+                        .min_workers
+                        .saturating_sub(inner.started_count())
+                        .min(inner.scale_up_batch)
+                        .max(1);
+                    let ready = inner.scale_up_burst(want).await;
+                    for id in ready {
+                        inner.handoff_or_park(id);
+                    }
+                }
+
                 let started = inner
                     .started
                     .lock()
@@ -747,11 +817,12 @@ impl WorkerPool {
                         }
                         continue;
                     }
+                    worker.refresh_rss_cache();
                     if worker.needs_recycle(inner.memory_limit_mb, inner.max_requests) {
                         info!(
                             worker = id,
                             requests = worker.requests_handled,
-                            rss_mb = ?worker.rss_mb(),
+                            rss_mb = ?worker.cached_rss_mb,
                             "monitor: recycling idle worker"
                         );
                         if let Err(err) = restart_worker(&mut worker, &inner.donor).await {
@@ -1100,26 +1171,33 @@ async fn restart_worker(worker: &mut Worker, donor: &Option<DonorHandle>) -> Res
     start_worker(worker, donor).await
 }
 
+/// Run one request. Returns `(response, needs_recycle)` so the caller can
+/// deliver the HTTP body before performing a restart.
 async fn run_on_worker(
     inner: &PoolInner,
     id: usize,
     request: RequestFrame,
-) -> Result<ResponseFrame> {
+) -> Result<(ResponseFrame, bool)> {
     let mut worker = inner.slots[id].lock().await;
     if worker.has_exited() {
         restart_worker(&mut worker, &inner.donor).await?;
+        {
+            let mut flags = inner.started.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = flags.get_mut(id) {
+                *slot = true;
+            }
+        }
     }
 
     match timeout(Duration::from_secs(30), worker.handle(&request)).await {
         Ok(Ok(response)) => {
-            let recycle = worker.needs_recycle(inner.memory_limit_mb, inner.max_requests);
-            if recycle {
-                info!(worker = id, "recycling worker after request");
-                if let Err(err) = restart_worker(&mut worker, &inner.donor).await {
-                    error!(worker = id, %err, "failed to recycle worker");
-                }
-            }
-            Ok(response)
+            // Request-count recycle only here; RSS uses the monitor cache.
+            let recycle = worker.needs_recycle(0, inner.max_requests)
+                || (inner.memory_limit_mb > 0
+                    && worker
+                        .cached_rss_mb
+                        .is_some_and(|rss| rss >= inner.memory_limit_mb));
+            Ok((response, recycle))
         }
         Ok(Err(err)) => {
             worker.stream = None;

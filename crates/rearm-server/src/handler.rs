@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::error;
+use uuid::Uuid;
 
 /// Shared application state for HTTP/1.1 and HTTP/3.
 #[derive(Clone)]
@@ -33,6 +34,14 @@ pub async fn handle_request(
     }
 
     if method == Method::GET && path == "/__rearm/metrics" {
+        if !metrics_authorized(&state.config.metrics_token, req.headers(), req.uri().query()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [("content-type", "text/plain; charset=utf-8")],
+                "Unauthorized",
+            )
+                .into_response();
+        }
         return metrics_response(state, req.uri().query()).await;
     }
 
@@ -45,15 +54,64 @@ pub async fn handle_request(
     match dispatch_php(state, remote_addr, req).await {
         Ok(res) => res,
         Err(err) => {
-            error!(error = %err, "request failed");
-            (
-                StatusCode::BAD_GATEWAY,
-                [("content-type", "text/plain; charset=utf-8")],
-                format!("bad gateway: {err}"),
-            )
-                .into_response()
+            let request_id = Uuid::new_v4().to_string();
+            error!(request_id = %request_id, error = %err, "request failed");
+            public_error_response(classify_dispatch_error(&err), request_id)
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PublicErrorKind {
+    BadGateway,
+    PayloadTooLarge,
+    ServiceUnavailable,
+    GatewayTimeout,
+}
+
+fn classify_dispatch_error(err: &anyhow::Error) -> PublicErrorKind {
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("payload too large")
+        || msg.contains("body too large")
+        || msg.contains("length limit")
+        || msg.contains("multipart payload too large")
+        || msg.contains("multipart too many parts")
+    {
+        return PublicErrorKind::PayloadTooLarge;
+    }
+    if msg.contains("queue full") || msg.contains("too many pending") {
+        return PublicErrorKind::ServiceUnavailable;
+    }
+    if msg.contains("timed out waiting") {
+        return PublicErrorKind::GatewayTimeout;
+    }
+    PublicErrorKind::BadGateway
+}
+
+fn public_error_response(kind: PublicErrorKind, request_id: String) -> Response {
+    let (status, body) = match kind {
+        PublicErrorKind::BadGateway => (StatusCode::BAD_GATEWAY, "Bad Gateway"),
+        PublicErrorKind::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large"),
+        PublicErrorKind::ServiceUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
+        PublicErrorKind::GatewayTimeout => (StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
+    };
+    let mut res = (
+        status,
+        [("content-type", "text/plain; charset=utf-8")],
+        body,
+    )
+        .into_response();
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), value);
+    }
+    if matches!(kind, PublicErrorKind::ServiceUnavailable) {
+        res.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_static("1"),
+        );
+    }
+    res
 }
 
 fn health_response() -> Response {
@@ -93,10 +151,33 @@ async fn metrics_response(state: AppState, query: Option<&str>) -> Response {
         .into_response()
 }
 
+/// When `expected` is empty, metrics stay open (local smoke). Otherwise require
+/// `Authorization: Bearer <token>` or `?token=<token>`.
+fn metrics_authorized(expected: &str, headers: &HeaderMap, query: Option<&str>) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let prefix = "Bearer ";
+        if let Some(token) = auth.strip_prefix(prefix) {
+            if token == expected {
+                return true;
+            }
+        }
+    }
+    let q = query.unwrap_or("");
+    query_value(q, "token").is_some_and(|token| token == expected)
+}
+
 /// True when query string contains `key=value` (exact pair).
 fn query_flag(query: &str, key: &str, value: &str) -> bool {
     let needle = format!("{key}={value}");
     query.split('&').any(|part| part == needle)
+}
+
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    query.split('&').find_map(|part| part.strip_prefix(&prefix))
 }
 
 async fn dispatch_php(
@@ -113,12 +194,38 @@ async fn dispatch_php(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| route_path.clone());
 
-    let headers_map = header_map_to_string_map(&parts.headers);
+    let mut headers_map = header_map_to_string_map(&parts.headers);
     let request_headers = parts.headers.clone();
+    // Internal hints for PHP $_SERVER (not forwarded as client-controlled truth).
+    headers_map
+        .entry("x-rearm-scheme".into())
+        .or_insert_with(|| {
+            if parts.uri.scheme_str() == Some("https") {
+                "https".into()
+            } else {
+                "http".into()
+            }
+        });
+    headers_map
+        .entry("x-rearm-protocol".into())
+        .or_insert_with(|| "HTTP/1.1".into());
 
     let frame = if is_multipart(&parts.headers) {
         let reconstructed = Request::from_parts(parts, body);
-        let parsed = multipart::parse_multipart(reconstructed, &state.config.upload_dir).await?;
+        let parsed = multipart::parse_multipart(
+            reconstructed,
+            &state.config.upload_dir,
+            state.config.multipart_limits(),
+        )
+        .await
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("too large") || msg.contains("too many parts") {
+                anyhow::anyhow!("multipart payload too large: {msg}")
+            } else {
+                err
+            }
+        })?;
         RequestFrame {
             method,
             uri,
@@ -130,7 +237,15 @@ async fn dispatch_php(
             control: None,
         }
     } else {
-        let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024).await?;
+        let limit = state.config.max_body_bytes.max(1);
+        let bytes = axum::body::to_bytes(body, limit).await.map_err(|err| {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("length limit") || msg.contains("too large") {
+                anyhow::anyhow!("body too large")
+            } else {
+                anyhow::anyhow!(err)
+            }
+        })?;
         RequestFrame {
             method,
             uri,
@@ -312,5 +427,37 @@ mod tests {
         headers.append(header::COOKIE, HeaderValue::from_static("b=2"));
         let map = header_map_to_string_map(&headers);
         assert_eq!(map.get("cookie").unwrap(), "a=1; b=2");
+    }
+
+    #[test]
+    fn gateway_error_hides_internal_details() {
+        let res = public_error_response(PublicErrorKind::BadGateway, "req-123".into());
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            res.headers().get("x-request-id").unwrap(),
+            "req-123"
+        );
+    }
+
+    #[test]
+    fn metrics_auth_allows_empty_token() {
+        assert!(metrics_authorized("", &HeaderMap::new(), None));
+    }
+
+    #[test]
+    fn metrics_auth_requires_bearer_or_query() {
+        assert!(!metrics_authorized("secret", &HeaderMap::new(), None));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret"),
+        );
+        assert!(metrics_authorized("secret", &headers, None));
+        assert!(metrics_authorized(
+            "secret",
+            &HeaderMap::new(),
+            Some("token=secret")
+        ));
     }
 }
