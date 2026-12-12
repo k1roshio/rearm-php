@@ -46,6 +46,30 @@ pub struct WorkerPool {
     inner: Arc<PoolInner>,
 }
 
+/// Schedulability / ownership of one worker slot (not request Busy — that is `busy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Empty,
+    Starting,
+    Ready,
+    Quarantined,
+}
+
+impl SlotState {
+    fn as_metric(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Quarantined => "quarantined",
+        }
+    }
+
+    fn occupies_capacity(self) -> bool {
+        !matches!(self, Self::Empty)
+    }
+}
+
 /// FIFO waiter: oldest request gets the next free / scaled worker.
 struct WaitEntry {
     alive: Arc<std::sync::atomic::AtomicBool>,
@@ -94,8 +118,8 @@ struct PoolInner {
     free: StdMutex<VecDeque<usize>>,
     /// Oldest-first queue of tasks waiting for a worker.
     wait_q: StdMutex<VecDeque<WaitEntry>>,
-    /// Which slot ids currently have a live (or starting) process.
-    started: StdMutex<Vec<bool>>,
+    /// Per-slot lifecycle (Empty only after confirmed exit/reap).
+    slot_state: StdMutex<Vec<SlotState>>,
     /// When each idle worker entered the free list.
     idle_since: StdMutex<Vec<Option<Instant>>>,
     waiters: AtomicUsize,
@@ -129,12 +153,32 @@ struct PoolInner {
 
 impl PoolInner {
     fn started_count(&self) -> usize {
-        self.started
+        self.slot_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|s| **s)
+            .filter(|s| s.occupies_capacity())
             .count()
+    }
+
+    fn slot_state(&self, id: usize) -> SlotState {
+        self.slot_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+            .unwrap_or(SlotState::Empty)
+    }
+
+    fn set_slot_state(&self, id: usize, state: SlotState) {
+        let mut states = self.slot_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = states.get_mut(id) {
+            *slot = state;
+        }
+    }
+
+    fn is_schedulable(&self, id: usize) -> bool {
+        matches!(self.slot_state(id), SlotState::Ready)
     }
 
     fn mark_busy(&self, id: usize) {
@@ -176,6 +220,9 @@ impl PoolInner {
     /// Give `id` to the oldest live waiter as a lease, or park it in `free`.
     /// Cancelled receivers are handled iteratively (no Drop→release recursion).
     fn handoff_or_park(self: &Arc<Self>, mut id: usize) {
+        if !self.is_schedulable(id) {
+            return;
+        }
         loop {
             let entry = {
                 let mut q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,6 +251,10 @@ impl PoolInner {
 
     fn release(self: &Arc<Self>, id: usize) {
         self.busy.fetch_sub(1, Ordering::Relaxed);
+        // Quarantined / Starting / Empty must not re-enter the free list.
+        if !self.is_schedulable(id) {
+            return;
+        }
         self.handoff_or_park(id);
     }
 
@@ -269,7 +320,7 @@ impl PoolInner {
         !matches!(*last, Some(t) if t.elapsed() < self.scale_up_cooldown)
     }
 
-    /// Reserve and start up to `want` stopped workers in parallel.
+    /// Reserve and start up to `want` empty workers in parallel.
     /// Returns successfully started ids (may be fewer than want).
     async fn scale_up_burst(self: &Arc<Self>, want: usize) -> Vec<usize> {
         if !self.spawn_gate.may_spawn() {
@@ -277,11 +328,11 @@ impl PoolInner {
         }
         let want = want.max(1).min(self.scale_up_batch);
         let ids: Vec<usize> = {
-            let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = self.slot_state.lock().unwrap_or_else(|e| e.into_inner());
             let mut ids = Vec::new();
-            for (i, flag) in started.iter_mut().enumerate() {
-                if !*flag {
-                    *flag = true;
+            for (i, state) in states.iter_mut().enumerate() {
+                if *state == SlotState::Empty {
+                    *state = SlotState::Starting;
                     ids.push(i);
                     if ids.len() >= want {
                         break;
@@ -306,10 +357,29 @@ impl PoolInner {
             join.push(tokio::spawn(async move {
                 let start_result = {
                     let mut worker = inner.slots[id].lock().await;
-                    start_worker(&mut worker, &inner.donor).await
+                    if worker.owns_process() {
+                        Err(anyhow!("scale_up refused: slot {id} still owns a process"))
+                    } else {
+                        start_worker(&mut worker, &inner.donor).await
+                    }
                 };
                 match start_result {
                     Ok(()) => {
+                        if !inner.spawn_gate.may_spawn() {
+                            // Drain began after spawn — tear down, do not publish Ready.
+                            let mut worker = inner.slots[id].lock().await;
+                            let _ = worker.shutdown().await;
+                            inner.set_slot_state(
+                                id,
+                                if worker.is_quarantined() || worker.owns_process() {
+                                    SlotState::Quarantined
+                                } else {
+                                    SlotState::Empty
+                                },
+                            );
+                            return None;
+                        }
+                        inner.set_slot_state(id, SlotState::Ready);
                         inner.scale_ups.fetch_add(1, Ordering::Relaxed);
                         info!(
                             pool = %inner.name,
@@ -323,10 +393,14 @@ impl PoolInner {
                     }
                     Err(err) => {
                         error!(worker = id, %err, "scale_up: worker start failed");
-                        let mut started = inner.started.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(slot) = started.get_mut(id) {
-                            *slot = false;
-                        }
+                        let worker = inner.slots[id].lock().await;
+                        let next = if worker.is_quarantined() || worker.owns_process() {
+                            SlotState::Quarantined
+                        } else {
+                            SlotState::Empty
+                        };
+                        drop(worker);
+                        inner.set_slot_state(id, next);
                         None
                     }
                 }
@@ -490,30 +564,40 @@ impl PoolInner {
         }
 
         for id in victims {
-            {
+            let outcome = {
                 let mut worker = self.slots[id].lock().await;
-                if let Err(err) = worker.shutdown().await {
-                    warn!(worker = id, %err, "scale_down shutdown incomplete");
+                match worker.shutdown().await {
+                    Ok(()) if !worker.owns_process() && !worker.is_quarantined() => {
+                        SlotState::Empty
+                    }
+                    Ok(()) | Err(_) => {
+                        warn!(
+                            worker = id,
+                            quarantined = worker.is_quarantined(),
+                            owns = worker.owns_process(),
+                            "scale_down incomplete; quarantining slot"
+                        );
+                        SlotState::Quarantined
+                    }
                 }
-            }
+            };
+            self.set_slot_state(id, outcome);
             {
-                let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(slot) = started.get_mut(id) {
-                    *slot = false;
-                }
                 let mut idle = self.idle_since.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = idle.get_mut(id) {
                     *slot = None;
                 }
             }
-            self.scale_downs.fetch_add(1, Ordering::Relaxed);
-            info!(
-                pool = %self.name,
-                worker = id,
-                started = self.started_count(),
-                min = self.min_workers,
-                "scale_down: stopped idle PHP worker"
-            );
+            if outcome == SlotState::Empty {
+                self.scale_downs.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    pool = %self.name,
+                    worker = id,
+                    started = self.started_count(),
+                    min = self.min_workers,
+                    "scale_down: stopped idle PHP worker"
+                );
+            }
         }
     }
 }
@@ -557,7 +641,7 @@ impl WorkerPool {
         let processes = Arc::new(ProcessRegistry::new(max));
         let spawn_gate = SpawnGate::new();
         let mut slots = Vec::with_capacity(max);
-        let mut started = vec![false; max];
+        let mut slot_state = vec![SlotState::Empty; max];
         let idle_since = vec![None; max];
 
         for id in 0..max {
@@ -591,10 +675,13 @@ impl WorkerPool {
 
         let mut free = VecDeque::with_capacity(min);
         let mut idle_since = idle_since;
+        for state in slot_state.iter_mut().take(min) {
+            *state = SlotState::Starting;
+        }
         for handle in join {
             match handle.await {
                 Ok((id, Ok(()))) => {
-                    started[id] = true;
+                    slot_state[id] = SlotState::Ready;
                     idle_since[id] = Some(Instant::now());
                     free.push_back(id);
                 }
@@ -605,8 +692,15 @@ impl WorkerPool {
                         error = %err,
                         "initial worker start failed; monitor will recover"
                     );
-                    // Do not park a dead slot as idle/ready.
-                    started[id] = false;
+                    slot_state[id] = if let Ok(worker) = slots[id].try_lock() {
+                        if worker.is_quarantined() || worker.owns_process() {
+                            SlotState::Quarantined
+                        } else {
+                            SlotState::Empty
+                        }
+                    } else {
+                        SlotState::Quarantined
+                    };
                     idle_since[id] = None;
                 }
                 Err(err) => {
@@ -635,7 +729,7 @@ impl WorkerPool {
                 slots,
                 free: StdMutex::new(free),
                 wait_q: StdMutex::new(VecDeque::new()),
-                started: StdMutex::new(started),
+                slot_state: StdMutex::new(slot_state),
                 idle_since: StdMutex::new(idle_since),
                 waiters: AtomicUsize::new(0),
                 busy: AtomicUsize::new(0),
@@ -726,12 +820,22 @@ impl WorkerPool {
                     // Deliver response + guard before recycle restart.
                     let _ = tx.send(Ok((response, guard)));
                     if recycle {
-                        let mut worker = inner.slots[lease.id()].lock().await;
-                        info!(worker = lease.id(), "recycling worker after request");
-                        if let Err(err) =
-                            restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await
-                        {
-                            error!(worker = lease.id(), %err, "failed to recycle worker");
+                        let id = lease.id();
+                        inner.set_slot_state(id, SlotState::Starting);
+                        let mut worker = inner.slots[id].lock().await;
+                        info!(worker = id, "recycling worker after request");
+                        match restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await {
+                            Ok(()) => inner.set_slot_state(id, SlotState::Ready),
+                            Err(err) => {
+                                error!(worker = id, %err, "failed to recycle worker");
+                                let next = if worker.is_quarantined() || worker.owns_process() {
+                                    SlotState::Quarantined
+                                } else {
+                                    SlotState::Empty
+                                };
+                                drop(worker);
+                                inner.set_slot_state(id, next);
+                            }
                         }
                     }
                 }
@@ -759,8 +863,8 @@ impl WorkerPool {
 
     pub async fn metrics(&self) -> PoolMetrics {
         let inner = &self.inner;
-        let started_flags = inner
-            .started
+        let states = inner
+            .slot_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -777,9 +881,8 @@ impl WorkerPool {
         let mut pids: Vec<Pid> = Vec::new();
 
         for (id, slot) in inner.slots.iter().enumerate() {
-            let started = started_flags.get(id).copied().unwrap_or(false);
-            // Skip stopped slots entirely — they only add noise to metrics.
-            if !started {
+            let slot_st = states.get(id).copied().unwrap_or(SlotState::Empty);
+            if !slot_st.occupies_capacity() {
                 continue;
             }
 
@@ -789,13 +892,17 @@ impl WorkerPool {
                     pid: None,
                     rss_mb: None,
                     requests: 0,
-                    state: "busy",
+                    state: slot_st.as_metric(),
                 });
                 continue;
             };
 
-            let state = if free_ids.contains(&id) {
+            let state = if slot_st == SlotState::Quarantined {
+                "quarantined"
+            } else if free_ids.contains(&id) {
                 "idle"
+            } else if slot_st == SlotState::Starting {
+                "starting"
             } else {
                 "busy"
             };
@@ -819,7 +926,7 @@ impl WorkerPool {
         }
 
         let idle = free_ids.len();
-        let started = started_flags.iter().filter(|s| **s).count();
+        let started = states.iter().filter(|s| s.occupies_capacity()).count();
         let busy = inner.busy.load(Ordering::Relaxed);
 
         PoolMetrics {
@@ -905,13 +1012,26 @@ impl WorkerPool {
                     inner.signal_wake();
                 }
 
-                let started = inner
-                    .started
+                let states = inner
+                    .slot_state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 for (id, slot) in inner.slots.iter().enumerate() {
-                    if !started.get(id).copied().unwrap_or(false) {
+                    let st = states.get(id).copied().unwrap_or(SlotState::Empty);
+                    if matches!(st, SlotState::Empty | SlotState::Starting) {
+                        continue;
+                    }
+                    if st == SlotState::Quarantined {
+                        // Retry reap/clear when possible; never spawn over quarantine.
+                        let Ok(mut worker) = slot.try_lock() else {
+                            continue;
+                        };
+                        if !worker.owns_process() {
+                            inner.set_slot_state(id, SlotState::Empty);
+                        } else if let Ok(()) = worker.force_kill_and_reap().await {
+                            inner.set_slot_state(id, SlotState::Empty);
+                        }
                         continue;
                     }
                     let Ok(mut worker) = slot.try_lock() else {
@@ -919,13 +1039,18 @@ impl WorkerPool {
                     };
                     if worker.has_exited() {
                         warn!(worker = id, "monitor: worker exited; restarting");
-                        if let Err(err) =
-                            restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await
-                        {
-                            error!(worker = id, %err, "monitor restart failed");
-                            let mut flags = inner.started.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(slot) = flags.get_mut(id) {
-                                *slot = false;
+                        inner.set_slot_state(id, SlotState::Starting);
+                        match restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await {
+                            Ok(()) => inner.set_slot_state(id, SlotState::Ready),
+                            Err(err) => {
+                                error!(worker = id, %err, "monitor restart failed");
+                                let next = if worker.is_quarantined() || worker.owns_process() {
+                                    SlotState::Quarantined
+                                } else {
+                                    SlotState::Empty
+                                };
+                                drop(worker);
+                                inner.set_slot_state(id, next);
                             }
                         }
                         continue;
@@ -938,10 +1063,19 @@ impl WorkerPool {
                             rss_mb = ?worker.cached_rss_mb,
                             "monitor: recycling idle worker"
                         );
-                        if let Err(err) =
-                            restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await
-                        {
-                            error!(worker = id, %err, "monitor recycle failed");
+                        inner.set_slot_state(id, SlotState::Starting);
+                        match restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await {
+                            Ok(()) => inner.set_slot_state(id, SlotState::Ready),
+                            Err(err) => {
+                                error!(worker = id, %err, "monitor recycle failed");
+                                let next = if worker.is_quarantined() || worker.owns_process() {
+                                    SlotState::Quarantined
+                                } else {
+                                    SlotState::Empty
+                                };
+                                drop(worker);
+                                inner.set_slot_state(id, next);
+                            }
                         }
                     }
                 }
@@ -952,19 +1086,25 @@ impl WorkerPool {
     pub async fn shutdown(&self) {
         self.begin_drain();
         info!(pool = %self.inner.name, "shutting down worker pool");
-        let started = self
-            .inner
-            .started
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // Cover Ready, Starting, Quarantined, and any worker that still owns a process
+        // — not only a stale started=true snapshot.
         for (id, slot) in self.inner.slots.iter().enumerate() {
-            if !started.get(id).copied().unwrap_or(false) {
+            let mut worker = slot.lock().await;
+            if !worker.owns_process() && matches!(self.inner.slot_state(id), SlotState::Empty) {
                 continue;
             }
-            let mut worker = slot.lock().await;
-            if let Err(err) = worker.shutdown().await {
-                warn!(worker = id, %err, "worker shutdown incomplete");
+            match worker.shutdown().await {
+                Ok(()) if !worker.owns_process() && !worker.is_quarantined() => {
+                    self.inner.set_slot_state(id, SlotState::Empty);
+                }
+                Ok(()) | Err(_) => {
+                    warn!(
+                        worker = id,
+                        quarantined = worker.is_quarantined(),
+                        "worker shutdown incomplete"
+                    );
+                    self.inner.set_slot_state(id, SlotState::Quarantined);
+                }
             }
         }
     }
@@ -1339,7 +1479,7 @@ async fn restart_worker(
     spawn_gate: &SpawnGate,
 ) -> Result<()> {
     worker.shutdown().await?;
-    if worker.is_quarantined() {
+    if worker.is_quarantined() || worker.owns_process() {
         return Err(anyhow!(
             "worker {} quarantined after incomplete kill; refusing restart",
             worker.id
@@ -1360,12 +1500,22 @@ async fn run_on_worker(
     request: RequestFrame,
 ) -> Result<(ResponseFrame, bool)> {
     let mut worker = inner.slots[id].lock().await;
+    if worker.is_quarantined() {
+        return Err(anyhow!("worker {id} is quarantined"));
+    }
     if worker.has_exited() {
-        restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await?;
-        {
-            let mut flags = inner.started.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = flags.get_mut(id) {
-                *slot = true;
+        inner.set_slot_state(id, SlotState::Starting);
+        match restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await {
+            Ok(()) => inner.set_slot_state(id, SlotState::Ready),
+            Err(err) => {
+                let next = if worker.is_quarantined() || worker.owns_process() {
+                    SlotState::Quarantined
+                } else {
+                    SlotState::Empty
+                };
+                drop(worker);
+                inner.set_slot_state(id, next);
+                return Err(err);
             }
         }
     }

@@ -104,8 +104,22 @@ impl Worker {
         Ok(())
     }
 
+    /// True when this slot still owns a live process or quarantine token.
+    pub fn owns_process(&self) -> bool {
+        self.quarantined
+            || self.registration.is_some()
+            || self.child.is_some()
+            || self.forked_pid.is_some()
+    }
+
     /// Spawn the PHP process and wait until the socket accepts connections.
     pub async fn start(&mut self) -> Result<()> {
+        if self.owns_process() {
+            return Err(anyhow!(
+                "spawn refused: slot {} still owns a process/quarantine",
+                self.id
+            ));
+        }
         let ticket = self
             .spawn_gate
             .try_begin_start()
@@ -192,9 +206,11 @@ impl Worker {
             self.stream = None;
             // Register before connect retry so force-kill can find the child.
             if let Err(err) = self.publish_process() {
-                // Own Child only — no registry token yet / register failed.
-                if let Some(mut child) = self.child.take() {
-                    let _ = child.start_kill();
+                // Keep Child until wait confirms exit — never drop without reap.
+                if let Err(reap_err) = self.kill_child_and_wait(Duration::from_secs(2)).await {
+                    self.quarantined = true;
+                    drop(ticket);
+                    return Err(err).context(reap_err);
                 }
                 drop(ticket);
                 return Err(err);
@@ -206,11 +222,40 @@ impl Worker {
                     Ok(())
                 }
                 Err(err) => {
-                    let _ = self.force_kill_and_reap().await;
+                    if let Err(reap_err) = self.force_kill_and_reap().await {
+                        drop(ticket);
+                        return Err(err).context(reap_err);
+                    }
                     drop(ticket);
                     Err(err)
                 }
             }
+        }
+    }
+
+    /// `start_kill` + `Child.wait` without releasing the handle early.
+    async fn kill_child_and_wait(&mut self, limit: Duration) -> Result<()> {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+        self.wait_child_exit(limit).await
+    }
+
+    async fn wait_child_exit(&mut self, limit: Duration) -> Result<()> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(());
+        };
+        match timeout(limit, child.wait()).await {
+            Ok(Ok(_status)) => {
+                self.child = None;
+                Ok(())
+            }
+            Ok(Err(err)) => Err(anyhow!("child wait failed: {err}")),
+            Err(_) => Err(anyhow!(
+                "worker {} child unreaped after {}",
+                self.id,
+                limit.as_secs()
+            )),
         }
     }
 
@@ -361,25 +406,19 @@ impl Worker {
         Ok(response)
     }
 
-    /// Sync signal path used when registration is known. Prefer
-    /// [`force_kill_and_reap`] so the slot is not reused before exit.
+    /// Signal without dropping `Child` (kept for [`force_kill_and_reap`]).
     pub fn force_kill(&mut self) {
         self.stream = None;
         self.forked_pid = None;
-        if let Some(mut child) = self.child.take() {
+        if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
         let Some(gen) = self.registration else {
-            // No token → do not touch the registry (avoids wildcard kill).
-            #[cfg(unix)]
-            {
-                let _ = std::fs::remove_file(&self.sock_path);
-            }
+            // No registry token: only Child ownership remains.
             return;
         };
         match self.processes.force_kill_registered(self.id, gen) {
             KillOutcome::Kept { reason, pid, .. } => {
-                // Keep **our** token; never adopt an observed foreign generation.
                 self.registration = Some(gen);
                 self.quarantined = true;
                 warn!(
@@ -396,10 +435,8 @@ impl Worker {
                     observed, expected, "stale generation on force-kill; dropping local token"
                 );
                 self.registration = None;
-                self.quarantined = false;
             }
             KillOutcome::Sent { .. } | KillOutcome::Gone { .. } | KillOutcome::Empty => {
-                // Sent keeps registry until reap; Gone/Empty already cleared.
                 if matches!(
                     self.processes.get_generation(self.id),
                     Some(g) if g == gen
@@ -410,25 +447,34 @@ impl Worker {
                 }
             }
         }
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&self.sock_path);
-        }
     }
 
     /// Signal (if needed) and wait for process exit before clearing registration.
     pub async fn force_kill_and_reap(&mut self) -> Result<()> {
         self.force_kill();
+        // Authoritative reap for cold-spawned workers.
+        if let Err(err) = self.wait_child_exit(Duration::from_secs(2)).await {
+            self.quarantined = true;
+            warn!(worker = self.id, %err, "child unreaped; quarantined");
+            return Err(err);
+        }
         let Some(gen) = self.registration else {
+            self.quarantined = false;
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&self.sock_path);
+            }
             return Ok(());
         };
+        // Secondary: wait until registry reports not-alive, then clear.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while self.processes.is_alive(self.id, gen) {
             if tokio::time::Instant::now() >= deadline {
+                self.quarantined = true;
                 warn!(
                     worker = self.id,
                     generation = gen,
-                    "reap deadline exceeded; leaving quarantine registration"
+                    "registry still alive after child wait; quarantined"
                 );
                 return Err(anyhow!(
                     "worker {} generation {gen} unreaped after SIGKILL",
@@ -437,12 +483,13 @@ impl Worker {
             }
             sleep(Duration::from_millis(20)).await;
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = timeout(Duration::from_secs(1), child.wait()).await;
-        }
         self.processes.clear_if_generation(self.id, gen);
         self.registration = None;
         self.quarantined = false;
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.sock_path);
+        }
         Ok(())
     }
 
@@ -455,23 +502,12 @@ impl Worker {
             let frame = RequestFrame::shutdown();
             let _ = timeout(Duration::from_millis(200), write_frame(stream, &frame)).await;
         }
-        // Grace window so PHP can finish control-frame cleanup before SIGKILL.
         let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
         while self.is_alive() && tokio::time::Instant::now() < grace_deadline {
             sleep(Duration::from_millis(20)).await;
         }
-        if self.is_alive() {
+        if self.is_alive() || self.owns_process() {
             self.force_kill_and_reap().await?;
-        } else if let Some(gen) = self.registration.take() {
-            self.processes.clear_if_generation(self.id, gen);
-            self.child = None;
-            self.forked_pid = None;
-            self.stream = None;
-            self.quarantined = false;
-            #[cfg(unix)]
-            {
-                let _ = std::fs::remove_file(&self.sock_path);
-            }
         }
         info!(worker = self.id, "worker shut down");
         Ok(())
