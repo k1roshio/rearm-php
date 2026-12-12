@@ -16,7 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use futures::future::BoxFuture;
 use rearm_protocol::RequestFrame;
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -209,8 +209,16 @@ struct ForgetBook {
 impl ForgetBook {
     const CAP: usize = 256;
 
+    /// Unique ForkKey ops across Reserved|Deferred|Queued|Inflight (never double-count).
     fn depth(&self) -> usize {
-        self.queue.len() + self.inflight.len() + self.reserved.len() + self.deferred.len()
+        let mut keys = HashSet::new();
+        keys.extend(self.reserved.keys().cloned());
+        keys.extend(self.deferred.keys().cloned());
+        keys.extend(self.inflight.keys().cloned());
+        for e in &self.queue {
+            keys.insert(e.operation_id.clone());
+        }
+        keys.len()
     }
 
     fn note_hwm(&mut self) {
@@ -302,15 +310,34 @@ impl ForgetBook {
         self.reserved.remove(operation_id);
     }
 
-    /// Park a full entry under deferred (counts toward CAP). Keeps reservation.
-    fn defer_entry(&mut self, entry: ForgetEntry) {
-        self.deferred
-            .entry(entry.operation_id.clone())
-            .or_insert(entry);
+    /// Convert Reserved → Deferred (same capacity unit). Only steals a reservation
+    /// whose epoch matches the entry — never rewrite ownership across epochs.
+    /// New deferred without prior matching reservation consumes a free slot or fails at CAP.
+    fn defer_entry(&mut self, entry: ForgetEntry) -> Result<(), (ForgetEntry, &'static str)> {
+        let op = entry.operation_id.clone();
+        let converted = match self.reserved.get(&op).copied() {
+            Some(ep) if ep == entry.epoch => {
+                self.reserved.remove(&op);
+                true
+            }
+            Some(_) => {
+                return Err((entry, "reservation_epoch_mismatch"));
+            }
+            None => false,
+        };
+        if self.deferred.contains_key(&op) {
+            self.deferred.insert(op, entry);
+            return Ok(());
+        }
+        if !converted && self.depth() >= Self::CAP {
+            return Err((entry, "capacity"));
+        }
+        self.deferred.insert(op, entry);
         self.note_hwm();
+        Ok(())
     }
 
-    /// Promote deferred entries whose epoch is live into the ready queue.
+    /// Promote deferred → queued when entry epoch is live (exactly-once state replace).
     fn promote_deferred(&mut self) {
         let live = self.active_epoch;
         let retired_before = self.retired_before_gen;
@@ -320,12 +347,10 @@ impl ForgetBook {
             let gen = self.epoch_to_gen.get(&e.epoch).copied();
             let proven_retired = gen.is_some_and(|g| g < retired_before);
             if proven_retired {
-                self.reserved.remove(&op);
                 continue;
             }
+            // Only promote the entry's own epoch — never rewrite ownership.
             if live == Some(e.epoch) {
-                // Convert reservation → queue (same as successful enqueue).
-                self.reserved.remove(&op);
                 if !self.inflight.contains_key(&op)
                     && !self.queue.iter().any(|q| q.operation_id == op)
                 {
@@ -339,8 +364,8 @@ impl ForgetBook {
         self.note_hwm();
     }
 
-    /// Enqueue converting a prior reservation, or consuming a free slot.
-    /// Proven retirement drops reservation. Mismatch defers full entry (no silent loss).
+    /// Enqueue converting a prior reservation/deferred, or consuming a free slot.
+    /// Mismatch converts Reserved→Deferred (same CAP unit), never double-counts.
     fn try_enqueue(&mut self, entry: ForgetEntry) -> Result<(), (ForgetEntry, &'static str)> {
         if self.epoch_proven_retired(entry.epoch) {
             self.reserved.remove(&entry.operation_id);
@@ -348,24 +373,34 @@ impl ForgetBook {
             return Err((entry, "epoch_retired"));
         }
         if self.active_epoch != Some(entry.epoch) {
-            self.defer_entry(entry.clone());
-            return Err((entry, "epoch_mismatch_deferred"));
+            let op = entry.operation_id.clone();
+            let epoch = entry.epoch;
+            self.defer_entry(entry)?;
+            // Deferred succeeds as retention — callers treat this as soft Err for wake/logging.
+            return Err((
+                ForgetEntry {
+                    operation_id: op,
+                    epoch,
+                    attempts: 0,
+                    next_at: Instant::now(),
+                },
+                "epoch_mismatch_deferred",
+            ));
         }
-        match self.reserved.get(&entry.operation_id).copied() {
-            Some(ep) if ep != entry.epoch => {
-                self.defer_entry(entry.clone());
+        if let Some(ep) = self.reserved.get(&entry.operation_id).copied() {
+            if ep != entry.epoch {
+                // Keep original reservation; do not rewrite ownership via deferred.
                 return Err((entry, "reservation_epoch_mismatch"));
             }
-            _ => {}
         }
-        let had_reservation = self.reserved.remove(&entry.operation_id).is_some();
-        self.deferred.remove(&entry.operation_id);
+        let had_token = self.reserved.remove(&entry.operation_id).is_some()
+            || self.deferred.remove(&entry.operation_id).is_some();
         if self.inflight.contains_key(&entry.operation_id)
             || self.queue.iter().any(|e| e.operation_id == entry.operation_id)
         {
             return Ok(());
         }
-        if !had_reservation && self.depth() >= Self::CAP {
+        if !had_token && self.depth() >= Self::CAP {
             return Err((entry, "capacity"));
         }
         self.queue.push_back(entry);
@@ -412,23 +447,41 @@ impl ForgetBook {
     }
 
     /// Retire wire epoch via local-gen watermark (never revivable).
+    /// Returns count of unique ops retired (exactly-once, no reserved+deferred double count).
     fn retire_epoch(&mut self, retired: u64) -> usize {
-        let before_q = self.queue.len();
+        let mut ops = HashSet::new();
+        for e in &self.queue {
+            if e.epoch == retired {
+                ops.insert(e.operation_id.clone());
+            }
+        }
+        for (op, ep) in &self.reserved {
+            if *ep == retired {
+                ops.insert(op.clone());
+            }
+        }
+        for (op, e) in &self.deferred {
+            if e.epoch == retired {
+                ops.insert(op.clone());
+            }
+        }
+        // Inflight with this epoch also counts once.
+        for (op, e) in &self.inflight {
+            if e.epoch == retired {
+                ops.insert(op.clone());
+            }
+        }
         self.queue.retain(|e| e.epoch != retired);
-        let from_queue = before_q.saturating_sub(self.queue.len());
-        let before_r = self.reserved.len();
         self.reserved.retain(|_, ep| *ep != retired);
-        let cleared_reserved = before_r.saturating_sub(self.reserved.len());
-        let before_d = self.deferred.len();
         self.deferred.retain(|_, e| e.epoch != retired);
-        let cleared_deferred = before_d.saturating_sub(self.deferred.len());
+        // Inflight stays until guard observes watermark; do not remove here.
         if let Some(g) = self.gen_of(retired) {
             self.retired_before_gen = self.retired_before_gen.max(g.saturating_add(1));
         }
         if self.active_epoch == Some(retired) {
             self.active_epoch = None;
         }
-        from_queue + cleared_reserved + cleared_deferred
+        ops.len()
     }
 }
 
@@ -1298,7 +1351,7 @@ impl DonorHandle {
                 drop(book);
                 self.wake.notify_one();
             }
-            Err((_e, "epoch_mismatch_deferred" | "reservation_epoch_mismatch")) => {
+            Err((_e, "epoch_mismatch_deferred")) => {
                 warn!(
                     %operation_id,
                     epoch,
@@ -1336,7 +1389,7 @@ impl DonorHandle {
         let mut book = self.forget_book.lock().unwrap_or_else(|e| e.into_inner());
         if let Err((_e, reason)) = book.try_enqueue(entry) {
             match reason {
-                "epoch_mismatch_deferred" | "reservation_epoch_mismatch" => {
+                "epoch_mismatch_deferred" => {
                     warn!(
                         %operation_id,
                         epoch,
@@ -2822,7 +2875,7 @@ impl DonorHandle {
                 drop(book);
                 self.wake.notify_one();
             }
-            Err((_e, "epoch_mismatch_deferred" | "reservation_epoch_mismatch")) => {
+            Err((_e, "epoch_mismatch_deferred")) => {
                 warn!(%operation_id, epoch = forget_epoch, "commit forget deferred");
             }
             Err((_e, reason)) => {
@@ -2930,7 +2983,7 @@ impl DonorHandle {
                     drop(book);
                     self.wake.notify_one();
                 }
-                Err((_e, "epoch_mismatch_deferred" | "reservation_epoch_mismatch")) => {
+                Err((_e, "epoch_mismatch_deferred")) => {
                     warn!(%operation_id, epoch = forget_epoch, "abort forget deferred");
                 }
                 Err((_e, reason)) => {
@@ -3093,21 +3146,18 @@ impl DonorHandle {
                     let done_n = Arc::clone(&done);
                     // Absolute work budget independent of any caller's join deadline/cancel.
                     let work_deadline = Instant::now() + Duration::from_secs(15);
-                    let published = Arc::new(AtomicBool::new(false));
                     let owner_task = {
                         let owner = owner.clone();
-                        let published = Arc::clone(&published);
                         let done_n = Arc::clone(&done_n);
                         tokio::spawn(async move {
                             let result = owner.execute_shutdown(work_deadline).await;
-                            owner.publish_shutdown_result_once(&published, result).await;
+                            owner.publish_shutdown_result_once(result).await;
                             done_n.notify_waiters();
                         })
                     };
                     // Supervisor: JoinError / panic before publish → guaranteed dirty Stopped.
                     let handle = {
                         let owner = owner.clone();
-                        let published = Arc::clone(&published);
                         let done_n = Arc::clone(&done_n);
                         tokio::spawn(async move {
                             match owner_task.await {
@@ -3115,14 +3165,11 @@ impl DonorHandle {
                                 Err(err) => {
                                     warn!(%err, "shutdown owner JoinError; publishing dirty");
                                     owner
-                                        .publish_shutdown_result_once(
-                                            &published,
-                                            ShutdownResult {
-                                                dirty: true,
-                                                pending_ops: usize::MAX,
-                                                forget_pending: usize::MAX,
-                                            },
-                                        )
+                                        .publish_shutdown_result_once(ShutdownResult {
+                                            dirty: true,
+                                            pending_ops: usize::MAX,
+                                            forget_pending: usize::MAX,
+                                        })
                                         .await;
                                     done_n.notify_waiters();
                                 }
@@ -3181,20 +3228,16 @@ impl DonorHandle {
         }
     }
 
-    /// Publish Stopped exactly once (owner body or JoinError supervisor).
-    async fn publish_shutdown_result_once(
-        &self,
-        published: &AtomicBool,
-        result: ShutdownResult,
-    ) {
-        if published
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
+    /// Publish Stopped exactly once. Lifecycle mutex is the sole linearization point —
+    /// never set a side-channel flag before the write (cancel between CAS and lock
+    /// would leave Stopping with no result).
+    async fn publish_shutdown_result_once(&self, result: ShutdownResult) {
         let mut life = self.lifecycle.lock().await;
-        if life.phase == LifecyclePhase::Stopped && life.shutdown_result.is_some() {
+        if life.shutdown_result.is_some() {
+            // Already published (owner or supervisor won the race).
+            if life.phase != LifecyclePhase::Stopped {
+                life.phase = LifecyclePhase::Stopped;
+            }
             return;
         }
         life.phase = LifecyclePhase::Stopped;
@@ -3956,8 +3999,10 @@ mod tests {
             next_at: Instant::now(),
         });
         assert!(matches!(err, Err((_, "epoch_mismatch_deferred"))));
-        assert!(book.reserved.contains_key("op"));
+        // Reserved→Deferred conversion: same CAP unit, never both.
+        assert!(!book.reserved.contains_key("op"));
         assert!(book.deferred.contains_key("op"));
+        assert_eq!(book.depth(), 1);
         // Restore live epoch 1 without retiring — promote deferred into queue.
         book.active_epoch = Some(1);
         book.promote_deferred();
@@ -3965,6 +4010,79 @@ mod tests {
         assert!(!book.reserved.contains_key("op"));
         assert_eq!(book.queue.len(), 1);
         assert_eq!(book.queue[0].operation_id, "op");
+        assert_eq!(book.depth(), 1);
+    }
+
+    #[test]
+    fn forget_defer_preserves_capacity_conservation() {
+        let mut book = ForgetBook::default();
+        book.set_active_epoch(1).unwrap();
+        for i in 0..ForgetBook::CAP {
+            book.try_reserve(&format!("r-{i}"), 1).unwrap();
+        }
+        assert_eq!(book.depth(), ForgetBook::CAP);
+        // Defer one reserved op → depth stays CAP (token convert, not add).
+        book.active_epoch = Some(2);
+        book.epoch_to_gen.insert(2, book.local_gen + 1);
+        book.local_gen += 1;
+        let _ = book.try_enqueue(ForgetEntry {
+            operation_id: "r-0".into(),
+            epoch: 1,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        assert_eq!(book.depth(), ForgetBook::CAP);
+        assert!(book.deferred.contains_key("r-0"));
+        assert!(!book.reserved.contains_key("r-0"));
+        // Defer all remaining reservations.
+        for i in 1..ForgetBook::CAP {
+            let _ = book.try_enqueue(ForgetEntry {
+                operation_id: format!("r-{i}"),
+                epoch: 1,
+                attempts: 0,
+                next_at: Instant::now(),
+            });
+        }
+        assert_eq!(book.depth(), ForgetBook::CAP);
+        assert_eq!(book.deferred.len(), ForgetBook::CAP);
+        assert!(book.reserved.is_empty());
+        // New deferred without reservation at full CAP must fail.
+        let err = book.defer_entry(ForgetEntry {
+            operation_id: "orphan".into(),
+            epoch: 1,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        assert!(matches!(err, Err((_, "capacity"))));
+        assert_eq!(book.depth(), ForgetBook::CAP);
+        // Retire counts unique ops once (not reserved+deferred double).
+        book.active_epoch = Some(1);
+        let cleared = book.retire_epoch(1);
+        assert_eq!(cleared, ForgetBook::CAP);
+        assert_eq!(book.depth(), 0);
+    }
+
+    #[test]
+    fn forget_reservation_epoch_mismatch_does_not_rewrite() {
+        let mut book = ForgetBook::default();
+        book.set_active_epoch(1).unwrap();
+        book.try_reserve("op", 1).unwrap();
+        book.set_active_epoch(1).unwrap(); // idempotent
+        // Force a live epoch that matches the *new* entry while reservation stays on 1.
+        book.active_epoch = Some(2);
+        book.epoch_to_gen.insert(2, book.local_gen + 1);
+        book.local_gen += 1;
+        book.active_epoch = Some(2);
+        let err = book.try_enqueue(ForgetEntry {
+            operation_id: "op".into(),
+            epoch: 2,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        assert!(matches!(err, Err((_, "reservation_epoch_mismatch"))));
+        assert_eq!(book.reserved.get("op"), Some(&1));
+        assert!(!book.deferred.contains_key("op"));
+        assert_eq!(book.depth(), 1);
     }
 
     #[test]
