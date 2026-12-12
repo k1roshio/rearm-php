@@ -308,13 +308,16 @@ impl Worker {
     pub fn clear_failed_attach(&mut self) {
         self.stream = None;
         self.forked_pid = None;
-        self.registration = None;
+        if let Some(gen) = self.registration.take() {
+            self.processes.clear_if_generation(self.id, gen);
+        }
         self.quarantined = false;
     }
 
     /// Abort incomplete — keep quarantine so nothing reuses the slot blindly.
     pub fn quarantine_failed_attach(&mut self) {
         self.stream = None;
+        // Keep registration if present so force paths can still signal.
         self.quarantined = true;
     }
 

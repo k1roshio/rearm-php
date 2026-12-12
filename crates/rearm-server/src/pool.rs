@@ -53,6 +53,8 @@ enum SlotState {
     Starting,
     Ready,
     Busy,
+    /// In-request recycle/recovery while a lease is still held (not schedulable).
+    Recovering,
     Quarantined,
 }
 
@@ -63,6 +65,7 @@ impl SlotState {
             Self::Starting => "starting",
             Self::Ready => "ready",
             Self::Busy => "busy",
+            Self::Recovering => "recovering",
             Self::Quarantined => "quarantined",
         }
     }
@@ -117,6 +120,9 @@ impl SchedCore {
 
     /// Reserve Empty → Starting for scale-up / warm boot.
     fn reserve_empty(&mut self, want: usize) -> Vec<usize> {
+        if want == 0 {
+            return Vec::new();
+        }
         let mut ids = Vec::new();
         for (i, state) in self.slots.iter_mut().enumerate() {
             if *state == SlotState::Empty {
@@ -162,27 +168,35 @@ impl SchedCore {
         self.park_ready(id);
     }
 
-    /// Busy → Starting for in-request recovery / recycle (lease still held).
-    fn begin_recovery(&mut self, id: usize) -> bool {
-        match self.state(id) {
-            SlotState::Busy | SlotState::Ready | SlotState::Starting => {
-                self.mark_starting(id);
-                true
-            }
-            SlotState::Empty | SlotState::Quarantined => false,
+    /// Busy → Recovering for in-request recovery / recycle (lease still held).
+    /// Requires matching lease generation; never accepts Ready (would race monitor).
+    fn begin_recovery(&mut self, id: usize, lease_gen: u64) -> bool {
+        if self.gen(id) != lease_gen {
+            return false;
         }
-    }
-
-    /// Publish Ready under an active lease (not yet in free).
-    /// Does not bump generation — the holding lease must still be able to release.
-    fn mark_ready_under_lease(&mut self, id: usize) {
+        if self.state(id) != SlotState::Busy {
+            return false;
+        }
         if let Some(slot) = self.slots.get_mut(id) {
-            *slot = SlotState::Ready;
+            *slot = SlotState::Recovering;
         }
         self.remove_from_free(id);
         if let Some(since) = self.idle_since.get_mut(id) {
             *since = None;
         }
+        true
+    }
+
+    /// Recovering → Busy after successful restart under the same lease.
+    fn complete_recovery(&mut self, id: usize, lease_gen: u64) -> bool {
+        if self.gen(id) != lease_gen || self.state(id) != SlotState::Recovering {
+            return false;
+        }
+        if let Some(slot) = self.slots.get_mut(id) {
+            *slot = SlotState::Busy;
+        }
+        self.remove_from_free(id);
+        true
     }
 
     /// Starting → Ready and enqueue exactly once. Bumps generation for new idle identity.
@@ -269,7 +283,7 @@ impl SchedCore {
         }
     }
 
-    /// Lease drop: only re-enter free when still Ready/Busy for this generation.
+    /// Lease drop: only re-enter free when still Busy for this generation.
     fn release_lease(&mut self, id: usize, gen: u64) -> bool {
         if self.gen(id) != gen {
             return false;
@@ -281,8 +295,12 @@ impl SchedCore {
                 }
                 true
             }
-            SlotState::Ready => true,
-            SlotState::Starting | SlotState::Empty | SlotState::Quarantined => false,
+            // Recovering must finish before Drop; do not park mid-recovery.
+            SlotState::Recovering
+            | SlotState::Ready
+            | SlotState::Starting
+            | SlotState::Empty
+            | SlotState::Quarantined => false,
         }
     }
 
@@ -358,6 +376,10 @@ impl WorkerLease {
 
     fn id(&self) -> usize {
         self.id.expect("WorkerLease used after drop")
+    }
+
+    fn gen(&self) -> u64 {
+        self.gen
     }
 
     /// Disarm RAII release and return the worker id (for iterative handoff).
@@ -440,23 +462,23 @@ impl PoolInner {
 
     /// Publish Ready only when the spawn gate still allows scheduling.
     /// Enqueues into free; caller must `handoff_or_park` exactly once.
+    /// Gate is re-checked under the sched lock to close the drain race.
     fn try_publish_ready(&self, id: usize) -> bool {
+        let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
         if !self.spawn_gate.may_spawn() {
             return false;
         }
-        let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
         sched.publish_ready(id);
         true
     }
 
-    /// Mark Ready under an active lease (recycle/recovery success). No free push.
-    fn mark_ready_under_lease(&self, id: usize) -> bool {
+    /// Recovering → Busy under an active lease after successful restart.
+    fn complete_recovery_under_lease(&self, id: usize, lease_gen: u64) -> bool {
         if !self.spawn_gate.may_spawn() {
             return false;
         }
         let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
-        sched.mark_ready_under_lease(id);
-        true
+        sched.complete_recovery(id, lease_gen)
     }
 
     fn signal_wake(&self) {
@@ -471,6 +493,9 @@ impl PoolInner {
 
     /// Give `id` to the oldest live waiter as a lease, or park it in `free`.
     /// Cancelled receivers are handled iteratively (no Drop→release recursion).
+    ///
+    /// Waiter pop + Ready→Busy happen under `wait_q` then `sched` without dropping
+    /// the waiter when take_ready fails (pushed back to front).
     fn handoff_or_park(self: &Arc<Self>, mut id: usize) {
         if self.spawn_gate.is_draining() {
             // Drain: park Ready workers but do not hand off to new waiters.
@@ -481,7 +506,14 @@ impl PoolInner {
         loop {
             let entry = {
                 let mut q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
-                q.pop_front()
+                // Skip dead waiters under the lock.
+                loop {
+                    match q.pop_front() {
+                        Some(e) if e.alive.load(Ordering::Relaxed) => break Some(e),
+                        Some(_) => continue,
+                        None => break None,
+                    }
+                }
             };
             let Some(entry) = entry else {
                 let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
@@ -489,14 +521,17 @@ impl PoolInner {
                 self.wake.notify_one();
                 return;
             };
-            if !entry.alive.load(Ordering::Relaxed) {
-                continue;
-            }
             let gen = {
                 let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
                 match sched.take_ready(id) {
                     Some(gen) => gen,
-                    None => return,
+                    None => {
+                        // Slot no longer Ready — restore waiter so it is not lost.
+                        drop(sched);
+                        let mut q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
+                        q.push_front(entry);
+                        return;
+                    }
                 }
             };
             self.busy.fetch_add(1, Ordering::Relaxed);
@@ -669,7 +704,10 @@ impl PoolInner {
                             worker = id,
                             started = inner.started_count(),
                             max = inner.max_workers,
-                            via_fork = inner.donor.is_some(),
+                            via_fork = inner
+                                .donor
+                                .as_ref()
+                                .is_some_and(|d| d.is_effective() && d.fork_ops() > 0),
                             "scale_up: started PHP worker"
                         );
                         (id, true)
@@ -1088,7 +1126,7 @@ impl WorkerPool {
                 return; // Drop(lease) releases
             }
 
-            match run_on_worker(&inner, lease.id(), request).await {
+            match run_on_worker(&inner, lease.id(), lease.gen(), request).await {
                 Ok((response, recycle)) => {
                     drop(uploads.take()); // unlink while disk permit still held
                     let guard = req_guard
@@ -1098,8 +1136,9 @@ impl WorkerPool {
                     let _ = tx.send(Ok((response, guard)));
                     if recycle {
                         let id = lease.id();
+                        let gen = lease.gen();
                         info!(worker = id, "recycling worker after request");
-                        if let Err(err) = recover_slot(&inner, id).await {
+                        if let Err(err) = recover_slot(&inner, id, gen).await {
                             error!(worker = id, %err, "failed to recycle worker");
                         }
                     }
@@ -1158,7 +1197,7 @@ impl WorkerPool {
                 SlotState::Quarantined => "quarantined",
                 SlotState::Ready => "idle",
                 SlotState::Starting => "starting",
-                SlotState::Busy => "busy",
+                SlotState::Busy | SlotState::Recovering => "busy",
                 SlotState::Empty => "empty",
             };
 
@@ -1183,7 +1222,7 @@ impl WorkerPool {
         let started = states.iter().filter(|s| s.occupies_capacity()).count();
         let busy = states
             .iter()
-            .filter(|s| matches!(s, SlotState::Busy))
+            .filter(|s| matches!(s, SlotState::Busy | SlotState::Recovering))
             .count();
 
         PoolMetrics {
@@ -1277,8 +1316,14 @@ impl WorkerPool {
                     .clone();
                 for (id, slot) in inner.slots.iter().enumerate() {
                     let st = states.get(id).copied().unwrap_or(SlotState::Empty);
-                    if matches!(st, SlotState::Empty | SlotState::Starting | SlotState::Busy) {
-                        // Busy is owned by a lease; Starting is in-flight start/recovery.
+                    if matches!(
+                        st,
+                        SlotState::Empty
+                            | SlotState::Starting
+                            | SlotState::Busy
+                            | SlotState::Recovering
+                    ) {
+                        // Busy/Recovering owned by a lease; Starting is in-flight start.
                         continue;
                     }
                     if st == SlotState::Quarantined {
@@ -1817,7 +1862,11 @@ impl PoolSet {
             report.merge(long.shutdown().await);
         }
         if let Some(donor) = &self.donor {
-            donor.shutdown().await;
+            if let Err(err) = donor.shutdown().await {
+                warn!(%err, "donor shutdown incomplete");
+                report.failed.push(usize::MAX); // sentinel: donor
+                report.unreaped.push(usize::MAX);
+            }
         }
         report
     }
@@ -1830,7 +1879,18 @@ impl PoolSet {
         }
         if let Some(donor) = &self.donor {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let _ = timeout(left.max(Duration::from_millis(1)), donor.shutdown()).await;
+            match timeout(left.max(Duration::from_millis(1)), donor.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(%err, "donor shutdown incomplete");
+                    report.failed.push(usize::MAX);
+                    report.unreaped.push(usize::MAX);
+                }
+                Err(_) => {
+                    warn!("donor shutdown timed out");
+                    report.unreaped.push(usize::MAX);
+                }
+            }
         }
         report
     }
@@ -1868,25 +1928,28 @@ async fn restart_worker(
     start_worker(worker, donor).await
 }
 
-/// Unified recovery: Busy/Ready → Starting → Ready-under-lease or Quarantined/Empty.
-/// Never leaves SlotState::Ready after a failed restart (lease Drop will not free it).
-async fn recover_slot(inner: &PoolInner, id: usize) -> Result<()> {
+/// Unified recovery: Busy → Recovering → Busy (same lease) or Quarantined/Empty.
+/// Never publishes Ready while a lease is held (monitor cannot steal the slot).
+async fn recover_slot(inner: &PoolInner, id: usize, lease_gen: u64) -> Result<()> {
     {
         let mut sched = inner.sched.lock().unwrap_or_else(|e| e.into_inner());
-        if !sched.begin_recovery(id) {
+        if !sched.begin_recovery(id, lease_gen) {
             return Err(anyhow!(
-                "worker {id} not recoverable from state {:?}",
-                sched.state(id)
+                "worker {id} not recoverable from state {:?} gen={}",
+                sched.state(id),
+                sched.gen(id)
             ));
         }
     }
     let mut worker = inner.slots[id].lock().await;
     match restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await {
         Ok(()) => {
-            if !inner.mark_ready_under_lease(id) {
+            if !inner.complete_recovery_under_lease(id, lease_gen) {
                 let _ = worker.shutdown().await;
                 inner.apply_worker_outcome(id, &worker);
-                return Err(anyhow!("pool draining; refused Ready publish for worker {id}"));
+                return Err(anyhow!(
+                    "pool draining or lease lost; refused Busy restore for worker {id}"
+                ));
             }
             Ok(())
         }
@@ -1902,6 +1965,7 @@ async fn recover_slot(inner: &PoolInner, id: usize) -> Result<()> {
 async fn run_on_worker(
     inner: &PoolInner,
     id: usize,
+    lease_gen: u64,
     request: RequestFrame,
 ) -> Result<(ResponseFrame, bool)> {
     {
@@ -1915,16 +1979,16 @@ async fn run_on_worker(
         }
         if worker.has_exited() {
             drop(worker);
-            recover_slot(inner, id).await?;
+            recover_slot(inner, id, lease_gen).await?;
         }
     }
 
     let mut worker = inner.slots[id].lock().await;
-    if matches!(
+    if !matches!(
         inner.slot_state(id),
-        SlotState::Quarantined | SlotState::Empty | SlotState::Starting
+        SlotState::Busy | SlotState::Recovering
     ) {
-        return Err(anyhow!("worker {id} not Ready/Busy for dispatch"));
+        return Err(anyhow!("worker {id} not Busy for dispatch"));
     }
 
     match timeout(Duration::from_secs(30), worker.handle(&request)).await {
@@ -1940,7 +2004,7 @@ async fn run_on_worker(
         Ok(Err(err)) => {
             worker.stream = None;
             drop(worker);
-            if let Err(rec_err) = recover_slot(inner, id).await {
+            if let Err(rec_err) = recover_slot(inner, id, lease_gen).await {
                 error!(worker = id, %rec_err, "IPC error recovery failed; slot quarantined");
             }
             Err(err)
@@ -1949,7 +2013,7 @@ async fn run_on_worker(
             warn!(worker = id, "PHP worker handle timed out; restarting");
             worker.stream = None;
             drop(worker);
-            if let Err(rec_err) = recover_slot(inner, id).await {
+            if let Err(rec_err) = recover_slot(inner, id, lease_gen).await {
                 error!(worker = id, %rec_err, "timeout recovery failed; slot quarantined");
             }
             Err(anyhow!("PHP worker timed out after 30s"))
@@ -2059,8 +2123,8 @@ mod sched_tests {
         s.reserve_empty(1);
         let gen = s.publish_ready(0);
         let _ = s.try_lease().unwrap();
-        assert!(s.begin_recovery(0));
-        assert_eq!(s.state(0), SlotState::Starting);
+        assert!(s.begin_recovery(0, gen));
+        assert_eq!(s.state(0), SlotState::Recovering);
         s.set_quarantined(0);
         assert!(!s.release_lease(0, gen));
         assert_eq!(s.state(0), SlotState::Quarantined);
@@ -2084,18 +2148,38 @@ mod sched_tests {
     }
 
     #[test]
-    fn under_lease_ready_keeps_generation() {
+    fn under_lease_recovery_stays_busy() {
         let mut s = SchedCore::new(1);
         s.reserve_empty(1);
         let gen = s.publish_ready(0);
         let (_, lease_gen) = s.try_lease().unwrap();
         assert_eq!(gen, lease_gen);
-        assert!(s.begin_recovery(0));
-        s.mark_ready_under_lease(0);
+        assert!(s.begin_recovery(0, lease_gen));
+        assert_eq!(s.state(0), SlotState::Recovering);
+        assert_eq!(s.ready_count(), 0);
+        assert!(!s.reserve_ready(0)); // monitor cannot steal
+        assert!(s.complete_recovery(0, lease_gen));
+        assert_eq!(s.state(0), SlotState::Busy);
         assert_eq!(s.gen(0), lease_gen);
         assert!(s.release_lease(0, lease_gen));
         s.park_ready(0);
         assert_eq!(s.free, VecDeque::from([0]));
+    }
+
+    #[test]
+    fn begin_recovery_rejects_ready_without_lease() {
+        let mut s = SchedCore::new(1);
+        s.reserve_empty(1);
+        let gen = s.publish_ready(0);
+        assert!(!s.begin_recovery(0, gen));
+        assert_eq!(s.state(0), SlotState::Ready);
+    }
+
+    #[test]
+    fn reserve_empty_zero_want() {
+        let mut s = SchedCore::new(2);
+        assert!(s.reserve_empty(0).is_empty());
+        assert_eq!(s.state(0), SlotState::Empty);
     }
 
     #[test]

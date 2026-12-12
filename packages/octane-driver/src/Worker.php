@@ -47,11 +47,21 @@ final class Worker
 
     /**
      * Pending fork operations awaiting Rust ACK/Abort (op_id → child pid).
-     * Donor remains authoritative for signal/reap until ACK or Abort.
+     * Donor remains authoritative for signal/reap until terminal outcome.
      *
      * @var array<string, int>
      */
     private array $pendingForks = [];
+
+    /**
+     * Terminal tombstones for completed ops (op_id → outcome payload).
+     * Bounded; prevents silent re-fork of the same operation_id.
+     *
+     * @var array<string, array{outcome: string, pid: ?int, reaped: bool}>
+     */
+    private array $forkTombstones = [];
+
+    private const FORK_TOMBSTONE_LIMIT = 256;
 
     public function __construct(
         private readonly string $appRoot,
@@ -291,6 +301,8 @@ final class Worker
                 $response = $this->handleForkAbortControl($request);
             } elseif ($control === 'fork-ack') {
                 $response = $this->handleForkAckControl($request);
+            } elseif ($control === 'fork-status') {
+                $response = $this->handleForkStatusControl($request);
             } else {
                 try {
                     $response = $handler($request);
@@ -348,6 +360,24 @@ final class Worker
             ];
         }
 
+        if (isset($this->forkTombstones[$opId])) {
+            $tomb = $this->forkTombstones[$opId];
+
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => $tomb['outcome'] === 'committed' || $tomb['outcome'] === 'aborted_reaped' || $tomb['outcome'] === 'never_created',
+                    'pid' => $tomb['pid'],
+                    'operation_id' => $opId,
+                    'outcome' => $tomb['outcome'],
+                    'reaped' => $tomb['reaped'],
+                    'replay' => true,
+                    'tombstone' => true,
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
         if (isset($this->pendingForks[$opId])) {
             // Idempotent: do not fork twice for the same operation_id.
             return [
@@ -357,6 +387,7 @@ final class Worker
                     'ok' => true,
                     'pid' => $this->pendingForks[$opId],
                     'operation_id' => $opId,
+                    'outcome' => 'pending',
                     'replay' => true,
                 ], JSON_THROW_ON_ERROR),
             ];
@@ -368,10 +399,17 @@ final class Worker
 
         $pid = pcntl_fork();
         if ($pid === -1) {
+            $this->rememberForkTombstone($opId, 'never_created', null, true);
+
             return [
                 'status' => 500,
                 'headers' => ['content-type' => 'application/json'],
-                'body' => json_encode(['ok' => false, 'error' => 'pcntl_fork failed'], JSON_THROW_ON_ERROR),
+                'body' => json_encode([
+                    'ok' => false,
+                    'error' => 'pcntl_fork failed',
+                    'operation_id' => $opId,
+                    'outcome' => 'never_created',
+                ], JSON_THROW_ON_ERROR),
             ];
         }
 
@@ -436,6 +474,7 @@ final class Worker
                 'ok' => true,
                 'pid' => $pid,
                 'operation_id' => $opId,
+                'outcome' => 'pending',
             ], JSON_THROW_ON_ERROR),
         ];
     }
@@ -451,37 +490,102 @@ final class Worker
             return [
                 'status' => 400,
                 'headers' => ['content-type' => 'application/json'],
-                'body' => json_encode(['ok' => false, 'error' => 'missing rearm-fork-op'], JSON_THROW_ON_ERROR),
+                'body' => json_encode(['ok' => false, 'error' => 'missing rearm-fork-op', 'outcome' => 'unknown'], JSON_THROW_ON_ERROR),
             ];
         }
 
-        $pid = $this->pendingForks[$opId] ?? null;
-        unset($this->pendingForks[$opId]);
+        if (isset($this->forkTombstones[$opId])) {
+            $tomb = $this->forkTombstones[$opId];
 
-        $killed = false;
-        $reaped = false;
-        if (is_int($pid) && $pid > 0 && function_exists('posix_kill')) {
-            $killed = @posix_kill($pid, SIGKILL);
-            if (function_exists('pcntl_waitpid')) {
-                $status = 0;
-                $waited = @pcntl_waitpid($pid, $status, WNOHANG);
-                // Block briefly if still running — donor must confirm exit.
-                if ($waited === 0) {
-                    $waited = @pcntl_waitpid($pid, $status, 0);
-                }
-                $reaped = $waited === $pid || $waited === -1;
-            }
-            fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} killed=".($killed ? '1' : '0')." reaped=".($reaped ? '1' : '0')."\n");
-        } else {
-            fwrite(STDERR, "[rearm-worker] donor abort op={$opId} (no pending child)\n");
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => in_array($tomb['outcome'], ['aborted_reaped', 'never_created', 'committed'], true),
+                    'operation_id' => $opId,
+                    'outcome' => $tomb['outcome'],
+                    'pid' => $tomb['pid'],
+                    'reaped' => $tomb['reaped'],
+                    'replay' => true,
+                    'tombstone' => true,
+                ], JSON_THROW_ON_ERROR),
+            ];
         }
 
+        if (! isset($this->pendingForks[$opId])) {
+            // Never saw this op — safe NeverCreated only if we can prove no child.
+            $this->rememberForkTombstone($opId, 'never_created', null, true);
+
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => true,
+                    'operation_id' => $opId,
+                    'outcome' => 'never_created',
+                    'aborted' => true,
+                    'pid' => null,
+                    'killed' => false,
+                    'reaped' => true,
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        $pid = $this->pendingForks[$opId];
+        $killed = false;
+        $reaped = false;
+        $outcome = 'unknown';
+
+        if (! is_int($pid) || $pid <= 0) {
+            unset($this->pendingForks[$opId]);
+            $this->rememberForkTombstone($opId, 'never_created', null, true);
+            $outcome = 'never_created';
+            $reaped = true;
+        } elseif (! function_exists('posix_kill') || ! function_exists('pcntl_waitpid')) {
+            // Cannot prove reap without posix/pcntl — keep pending, report unknown.
+            $outcome = 'unknown';
+            fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} missing posix/pcntl\n");
+        } else {
+            $killed = @posix_kill($pid, SIGKILL) || (function_exists('posix_get_last_error') && posix_get_last_error() === 3 /* ESRCH */);
+            $deadline = microtime(true) + 2.0;
+            while (microtime(true) < $deadline) {
+                $status = 0;
+                $waited = @pcntl_waitpid($pid, $status, WNOHANG);
+                if ($waited === $pid) {
+                    $reaped = true;
+                    break;
+                }
+                if ($waited === -1) {
+                    // ECHILD often means already reaped by SIGCHLD handler — treat as reaped.
+                    $errno = function_exists('pcntl_get_last_error') ? pcntl_get_last_error() : 0;
+                    if ($errno === 10 /* ECHILD */ || $errno === 0) {
+                        $reaped = true;
+                        break;
+                    }
+                    break;
+                }
+                usleep(20_000);
+            }
+            if ($reaped) {
+                unset($this->pendingForks[$opId]);
+                $this->rememberForkTombstone($opId, 'aborted_reaped', $pid, true);
+                $outcome = 'aborted_reaped';
+            } else {
+                // Keep pending so a retry Abort can finish; do not allow cold spawn.
+                $outcome = 'pending';
+            }
+            fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} killed=".($killed ? '1' : '0')." reaped=".($reaped ? '1' : '0')." outcome={$outcome}\n");
+        }
+
+        $ok = in_array($outcome, ['aborted_reaped', 'never_created'], true);
+
         return [
-            'status' => 200,
+            'status' => $ok ? 200 : 409,
             'headers' => ['content-type' => 'application/json'],
             'body' => json_encode([
-                'ok' => true,
+                'ok' => $ok,
                 'operation_id' => $opId,
+                'outcome' => $outcome,
                 'aborted' => true,
                 'pid' => $pid,
                 'killed' => $killed,
@@ -501,13 +605,46 @@ final class Worker
             return [
                 'status' => 400,
                 'headers' => ['content-type' => 'application/json'],
-                'body' => json_encode(['ok' => false, 'error' => 'missing rearm-fork-op'], JSON_THROW_ON_ERROR),
+                'body' => json_encode(['ok' => false, 'error' => 'missing rearm-fork-op', 'outcome' => 'unknown'], JSON_THROW_ON_ERROR),
             ];
         }
 
-        $pid = $this->pendingForks[$opId] ?? null;
+        if (isset($this->forkTombstones[$opId])) {
+            $tomb = $this->forkTombstones[$opId];
+            $committed = $tomb['outcome'] === 'committed';
+
+            return [
+                'status' => $committed ? 200 : 409,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => $committed,
+                    'operation_id' => $opId,
+                    'outcome' => $tomb['outcome'],
+                    'acked' => $committed,
+                    'pid' => $tomb['pid'],
+                    'replay' => true,
+                    'tombstone' => true,
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        if (! isset($this->pendingForks[$opId])) {
+            return [
+                'status' => 404,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => false,
+                    'operation_id' => $opId,
+                    'outcome' => 'unknown',
+                    'error' => 'no pending fork for ACK',
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        $pid = $this->pendingForks[$opId];
         unset($this->pendingForks[$opId]);
-        fwrite(STDERR, "[rearm-worker] donor ack op={$opId} pid=".($pid ?? 0)."\n");
+        $this->rememberForkTombstone($opId, 'committed', $pid, false);
+        fwrite(STDERR, "[rearm-worker] donor ack op={$opId} pid={$pid}\n");
 
         return [
             'status' => 200,
@@ -515,10 +652,82 @@ final class Worker
             'body' => json_encode([
                 'ok' => true,
                 'operation_id' => $opId,
+                'outcome' => 'committed',
                 'acked' => true,
                 'pid' => $pid,
             ], JSON_THROW_ON_ERROR),
         ];
+    }
+
+    /**
+     * Status lookup for lost-ACK reconciliation (same op_id).
+     *
+     * @param  array{headers?: array<string, string>}  $request
+     * @return array{status: int, headers: array<string, string>, body: string}
+     */
+    private function handleForkStatusControl(array $request): array
+    {
+        $opId = $this->headerValue($request['headers'] ?? [], 'rearm-fork-op');
+        if ($opId === '') {
+            return [
+                'status' => 400,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode(['ok' => false, 'error' => 'missing rearm-fork-op', 'outcome' => 'unknown'], JSON_THROW_ON_ERROR),
+            ];
+        }
+        if (isset($this->forkTombstones[$opId])) {
+            $tomb = $this->forkTombstones[$opId];
+
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => true,
+                    'operation_id' => $opId,
+                    'outcome' => $tomb['outcome'],
+                    'pid' => $tomb['pid'],
+                    'reaped' => $tomb['reaped'],
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+        if (isset($this->pendingForks[$opId])) {
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => true,
+                    'operation_id' => $opId,
+                    'outcome' => 'pending',
+                    'pid' => $this->pendingForks[$opId],
+                    'reaped' => false,
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        return [
+            'status' => 404,
+            'headers' => ['content-type' => 'application/json'],
+            'body' => json_encode([
+                'ok' => false,
+                'operation_id' => $opId,
+                'outcome' => 'unknown',
+            ], JSON_THROW_ON_ERROR),
+        ];
+    }
+
+    /**
+     * @param  ?int  $pid
+     */
+    private function rememberForkTombstone(string $opId, string $outcome, $pid, bool $reaped): void
+    {
+        $this->forkTombstones[$opId] = [
+            'outcome' => $outcome,
+            'pid' => $pid,
+            'reaped' => $reaped,
+        ];
+        while (count($this->forkTombstones) > self::FORK_TOMBSTONE_LIMIT) {
+            array_shift($this->forkTombstones);
+        }
     }
 
     /**

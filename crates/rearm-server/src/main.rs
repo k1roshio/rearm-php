@@ -135,14 +135,19 @@ async fn main() -> Result<()> {
     let report = pools.shutdown_with_deadline(deadline).await;
     if report.is_clean() {
         info!("shutdown complete");
+        Ok(())
     } else {
         warn!(
             unreaped = report.unreaped.len(),
             failed = report.failed.len(),
             "shutdown finished with unreaped or failed workers"
         );
+        Err(anyhow::anyhow!(
+            "unclean shutdown: unreaped={} failed={}",
+            report.unreaped.len(),
+            report.failed.len()
+        ))
     }
-    Ok(())
 }
 
 async fn shutdown_signal() {

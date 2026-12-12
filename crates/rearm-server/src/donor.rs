@@ -1,12 +1,12 @@
 //! Shared warm PHP donor: boots Laravel once, then `pcntl_fork`s children for scale-up.
 //!
 //! Ownership model (transactional warm fork):
-//! 1. PREPARE — Rust issues `operation_id` + SpawnTicket context on the target slot.
-//! 2. FORK — donor creates the child and keeps it in `pendingForks` until ACK/Abort.
-//! 3. CONNECT — Rust connects to the unique worker socket (identity = path + op).
-//! 4. REGISTER — only after connect, open pidfd and register (no bare-PID kill).
-//! 5. ACK — donor drops pending; SIGCHLD still reaps. Child is Ready for scheduling.
-//! 6. ABORT — on timeout/cancel/connect/register failure donor SIGKILL+waitpid confirms.
+//! 1. PREPARE — register durable `PendingFork(operation_id)` before sending FORK.
+//! 2. FORK — donor creates the child; keeps pending until ACK/Abort terminal outcome.
+//! 3. CONNECT — Rust connects to the unique worker socket.
+//! 4. REGISTER — open pidfd after connect; CommitPending until ACK confirmed.
+//! 5. ACK / STATUS — only then Committed (schedulable Ready) and fork_ops++.
+//! 6. ABORT — cold fallback only after AbortedReaped or proven NeverCreated.
 
 use crate::config::Config;
 use crate::process::{ProcessRegistry, SpawnGate};
@@ -16,12 +16,52 @@ use rearm_protocol::RequestFrame;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+/// Terminal / intermediate outcomes for one fork operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkOutcome {
+    /// Child confirmed killed and reaped by donor.
+    AbortedReaped,
+    /// Fork never created a child (or proven absent).
+    NeverCreated,
+    /// Donor still has a live pending child.
+    Pending,
+    /// Ownership transferred; worker may be published Ready.
+    Committed,
+    /// Cannot prove safety — quarantine, no cold spawn.
+    Unknown,
+}
+
+impl ForkOutcome {
+    pub fn allows_cold_fallback(&self) -> bool {
+        matches!(self, Self::AbortedReaped | Self::NeverCreated)
+    }
+
+    fn from_php(s: &str) -> Self {
+        match s {
+            "aborted_reaped" => Self::AbortedReaped,
+            "never_created" => Self::NeverCreated,
+            "pending" => Self::Pending,
+            "committed" => Self::Committed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Durable in-flight fork op — survives Drop/cancel until reconciled.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // identity retained for future supervisor reconciliation / metrics
+struct PendingFork {
+    operation_id: String,
+    worker_id: usize,
+    sock: String,
+}
 
 /// Process-wide donor used by every WorkerPool (short and long).
 #[derive(Clone)]
@@ -31,6 +71,8 @@ pub struct DonorHandle {
     effective: Arc<AtomicBool>,
     fork_ops: Arc<AtomicU64>,
     fork_fallbacks: Arc<AtomicU64>,
+    /// Ops that must be aborted/reconciled before cold spawn or Empty.
+    pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,18 +83,28 @@ struct ForkResponseBody {
     #[serde(default)]
     operation_id: Option<String>,
     #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
     error: Option<String>,
     #[serde(default)]
     replay: bool,
 }
 
 #[derive(Debug, Deserialize)]
-struct ForkControlAckBody {
+struct ForkControlBody {
     ok: bool,
     #[serde(default)]
+    #[allow(dead_code)]
     error: Option<String>,
     #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
     reaped: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pid: Option<u32>,
+    #[serde(default)]
+    acked: Option<bool>,
 }
 
 /// Whether this host can run transactional warm fork (Linux + pcntl path).
@@ -92,6 +144,7 @@ impl DonorHandle {
             effective: Arc::new(AtomicBool::new(true)),
             fork_ops: Arc::new(AtomicU64::new(0)),
             fork_fallbacks: Arc::new(AtomicU64::new(0)),
+            pending: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -107,31 +160,62 @@ impl DonorHandle {
         self.fork_fallbacks.load(Ordering::Relaxed)
     }
 
+    pub fn pending_ops(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     pub fn record_fallback(&self) {
         self.fork_fallbacks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Ask the donor to fork a child listening on `target.sock_path`.
     ///
-    /// Transactional: donor owns kill/reap until ACK; Rust registers pidfd only
-    /// after a successful socket connect. Failures issue Abort before returning.
-    pub async fn fork_into(&self, target: &mut Worker) -> Result<()> {
+    /// Returns Ok only after confirmed Committed (ACK or STATUS). Errors carry
+    /// whether cold fallback is allowed via [`ForkError`].
+    pub async fn fork_into(&self, target: &mut Worker) -> Result<(), ForkError> {
         if !target.spawn_gate.may_spawn() {
-            return Err(anyhow!("fork refused: pool draining"));
+            return Err(ForkError::new(
+                ForkOutcome::NeverCreated,
+                anyhow!("fork refused: pool draining"),
+            ));
         }
         if target.owns_process() {
-            return Err(anyhow!(
-                "fork refused: slot {} still owns a process/quarantine",
-                target.id
+            return Err(ForkError::new(
+                ForkOutcome::Unknown,
+                anyhow!(
+                    "fork refused: slot {} still owns a process/quarantine",
+                    target.id
+                ),
             ));
         }
 
         let operation_id = Uuid::new_v4().to_string();
-        target.cleanup_sock().await?;
-
         let sock = target.sock_path.to_string_lossy().into_owned();
-        let id = target.id.to_string();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.insert(
+                operation_id.clone(),
+                PendingFork {
+                    operation_id: operation_id.clone(),
+                    worker_id: target.id,
+                    sock: sock.clone(),
+                },
+            );
+        }
 
+        if let Err(err) = target.cleanup_sock().await {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            self.forget_if_terminal(&operation_id, &outcome);
+            return Err(ForkError::new(outcome, err.context("cleanup_sock before fork")));
+        }
+
+        let id = target.id.to_string();
         let mut headers = HashMap::new();
         headers.insert("rearm-fork-sock".into(), sock);
         headers.insert("rearm-fork-id".into(), id);
@@ -154,50 +238,145 @@ impl DonorHandle {
                 Ok(Ok(response)) => response,
                 Ok(Err(err)) => {
                     donor.stream = None;
-                    return Err(err).context("donor fork control");
+                    drop(donor);
+                    // Unknown whether child was created — must Abort before any fallback.
+                    let outcome = self
+                        .abort_until_terminal(&operation_id)
+                        .await
+                        .unwrap_or(ForkOutcome::Unknown);
+                    self.forget_if_terminal(&operation_id, &outcome);
+                    target.quarantine_failed_attach();
+                    return Err(ForkError::new(
+                        if outcome.allows_cold_fallback() {
+                            outcome
+                        } else {
+                            ForkOutcome::Unknown
+                        },
+                        err.context("donor fork control"),
+                    ));
                 }
                 Err(_) => {
                     donor.stream = None;
-                    // Unknown outcome — abort best-effort so donor does not leak.
                     drop(donor);
-                    let _ = self.abort_fork(&operation_id).await;
-                    return Err(anyhow!(
-                        "donor fork timed out after 10s (abort issued for op={operation_id})"
+                    let outcome = self
+                        .abort_until_terminal(&operation_id)
+                        .await
+                        .unwrap_or(ForkOutcome::Unknown);
+                    self.forget_if_terminal(&operation_id, &outcome);
+                    if !outcome.allows_cold_fallback() {
+                        target.quarantine_failed_attach();
+                    }
+                    return Err(ForkError::new(
+                        outcome,
+                        anyhow!("donor fork timed out after 10s (op={operation_id})"),
                     ));
                 }
             }
         };
 
         if response.status != 200 {
-            let body = String::from_utf8_lossy(&response.body);
-            let _ = self.abort_fork(&operation_id).await;
-            return Err(anyhow!(
-                "donor fork rejected status={} body={}",
-                response.status,
-                body
+            let body = String::from_utf8_lossy(&response.body).into_owned();
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            self.forget_if_terminal(&operation_id, &outcome);
+            if !outcome.allows_cold_fallback() {
+                target.quarantine_failed_attach();
+            }
+            return Err(ForkError::new(
+                outcome,
+                anyhow!(
+                    "donor fork rejected status={} body={}",
+                    response.status,
+                    body
+                ),
             ));
         }
 
-        let parsed: ForkResponseBody =
-            serde_json::from_slice(&response.body).context("parse donor fork JSON body")?;
-        if !parsed.ok {
-            let _ = self.abort_fork(&operation_id).await;
-            return Err(anyhow!(
-                "donor fork failed: {}",
-                parsed.error.unwrap_or_else(|| "unknown".into())
+        let parsed: ForkResponseBody = match serde_json::from_slice(&response.body) {
+            Ok(p) => p,
+            Err(err) => {
+                let outcome = self
+                    .abort_until_terminal(&operation_id)
+                    .await
+                    .unwrap_or(ForkOutcome::Unknown);
+                self.forget_if_terminal(&operation_id, &outcome);
+                if !outcome.allows_cold_fallback() {
+                    target.quarantine_failed_attach();
+                }
+                return Err(ForkError::new(
+                    outcome,
+                    anyhow!(err).context("parse donor fork JSON body"),
+                ));
+            }
+        };
+
+        if let Some(op) = parsed.operation_id.as_deref() {
+            if op != operation_id {
+                let outcome = self
+                    .abort_until_terminal(&operation_id)
+                    .await
+                    .unwrap_or(ForkOutcome::Unknown);
+                self.forget_if_terminal(&operation_id, &outcome);
+                target.quarantine_failed_attach();
+                return Err(ForkError::new(
+                    ForkOutcome::Unknown,
+                    anyhow!("donor fork operation_id mismatch"),
+                ));
+            }
+        } else {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            self.forget_if_terminal(&operation_id, &outcome);
+            target.quarantine_failed_attach();
+            return Err(ForkError::new(
+                ForkOutcome::Unknown,
+                anyhow!("donor fork missing operation_id"),
             ));
         }
-        if parsed
-            .operation_id
-            .as_deref()
-            .is_some_and(|op| op != operation_id)
-        {
-            let _ = self.abort_fork(&operation_id).await;
-            return Err(anyhow!("donor fork operation_id mismatch"));
+
+        if !parsed.ok {
+            let php_out = parsed
+                .outcome
+                .as_deref()
+                .map(ForkOutcome::from_php)
+                .unwrap_or(ForkOutcome::Unknown);
+            let outcome = if php_out == ForkOutcome::NeverCreated {
+                ForkOutcome::NeverCreated
+            } else {
+                self.abort_until_terminal(&operation_id)
+                    .await
+                    .unwrap_or(ForkOutcome::Unknown)
+            };
+            self.forget_if_terminal(&operation_id, &outcome);
+            if !outcome.allows_cold_fallback() {
+                target.quarantine_failed_attach();
+            }
+            return Err(ForkError::new(
+                outcome,
+                anyhow!(
+                    "donor fork failed: {}",
+                    parsed.error.unwrap_or_else(|| "unknown".into())
+                ),
+            ));
         }
-        let pid = parsed
-            .pid
-            .ok_or_else(|| anyhow!("donor fork ok but missing pid"))?;
+
+        let Some(pid) = parsed.pid else {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            self.forget_if_terminal(&operation_id, &outcome);
+            target.quarantine_failed_attach();
+            return Err(ForkError::new(
+                outcome,
+                anyhow!("donor fork ok but missing pid"),
+            ));
+        };
+
         if parsed.replay {
             warn!(
                 worker = target.id,
@@ -207,50 +386,168 @@ impl DonorHandle {
             );
         }
 
-        // CONNECT before register: donor remains kill authority until ACK.
+        // CONNECT then register — donor owns kill until ACK. CommitPending locally.
         match target.attach_forked_pending(pid).await {
-            Ok(()) => {
-                if let Err(err) = self.ack_fork(&operation_id).await {
-                    warn!(%err, %operation_id, "fork ACK failed after connect; worker already live");
+            Ok(()) => match self.confirm_commit(&operation_id).await {
+                Ok(ForkOutcome::Committed) => {
+                    self.forget_if_terminal(&operation_id, &ForkOutcome::Committed);
+                    self.fork_ops.fetch_add(1, Ordering::Relaxed);
+                    info!(
+                        worker = target.id,
+                        pid,
+                        %operation_id,
+                        "warm fork committed"
+                    );
+                    Ok(())
                 }
-                self.fork_ops.fetch_add(1, Ordering::Relaxed);
-                info!(
-                    worker = target.id,
-                    pid,
-                    %operation_id,
-                    "warm fork committed"
-                );
-                Ok(())
-            }
+                commit_err => {
+                    let prior = match &commit_err {
+                        Ok(o) => *o,
+                        Err(e) => e.outcome,
+                    };
+                    // Connected without confirmed ACK — never treat as Ready; Abort if pending.
+                    let abort_out = self
+                        .abort_until_terminal(&operation_id)
+                        .await
+                        .unwrap_or(prior);
+                    self.forget_if_terminal(&operation_id, &abort_out);
+                    target.quarantine_failed_attach();
+                    Err(ForkError::new(
+                        ForkOutcome::Unknown,
+                        anyhow!("fork ACK/STATUS not committed (outcome={abort_out:?})"),
+                    ))
+                }
+            },
             Err(err) => {
-                // ABORT: donor must terminate/reap; do not cold-spawn over a live child.
-                match self.abort_fork(&operation_id).await {
-                    Ok(()) => {
-                        target.clear_failed_attach();
-                        Err(err).context("fork attach failed; donor abort confirmed")
-                    }
-                    Err(abort_err) => {
-                        target.quarantine_failed_attach();
-                        Err(err).context(format!(
-                            "fork attach failed; donor abort incomplete ({abort_err}); quarantined"
+                let outcome = self
+                    .abort_until_terminal(&operation_id)
+                    .await
+                    .unwrap_or(ForkOutcome::Unknown);
+                self.forget_if_terminal(&operation_id, &outcome);
+                if outcome.allows_cold_fallback() {
+                    target.clear_failed_attach();
+                } else {
+                    target.quarantine_failed_attach();
+                }
+                Err(ForkError::new(
+                    outcome,
+                    err.context("fork attach failed"),
+                ))
+            }
+        }
+    }
+
+    async fn confirm_commit(&self, operation_id: &str) -> Result<ForkOutcome, ForkError> {
+        match self.control_op("fork-ack", operation_id).await {
+            Ok(body) => {
+                let outcome = body
+                    .outcome
+                    .as_deref()
+                    .map(ForkOutcome::from_php)
+                    .unwrap_or(if body.ok && body.acked.unwrap_or(false) {
+                        ForkOutcome::Committed
+                    } else {
+                        ForkOutcome::Unknown
+                    });
+                if outcome == ForkOutcome::Committed {
+                    return Ok(ForkOutcome::Committed);
+                }
+                // Lost ACK race: query STATUS before Abort.
+                match self.control_op("fork-status", operation_id).await {
+                    Ok(st) => {
+                        let st_out = st
+                            .outcome
+                            .as_deref()
+                            .map(ForkOutcome::from_php)
+                            .unwrap_or(ForkOutcome::Unknown);
+                        if st_out == ForkOutcome::Committed {
+                            return Ok(ForkOutcome::Committed);
+                        }
+                        Err(ForkError::new(
+                            st_out,
+                            anyhow!("fork ACK not committed; status={st_out:?}"),
                         ))
                     }
+                    Err(e) => Err(ForkError::new(
+                        ForkOutcome::Unknown,
+                        e.context("fork-status after failed ACK"),
+                    )),
+                }
+            }
+            Err(err) => {
+                // Response lost — STATUS before blind Abort.
+                match self.control_op("fork-status", operation_id).await {
+                    Ok(st) => {
+                        let st_out = st
+                            .outcome
+                            .as_deref()
+                            .map(ForkOutcome::from_php)
+                            .unwrap_or(ForkOutcome::Unknown);
+                        if st_out == ForkOutcome::Committed {
+                            return Ok(ForkOutcome::Committed);
+                        }
+                        Err(ForkError::new(
+                            st_out,
+                            err.context(format!("fork-ack failed; status={st_out:?}")),
+                        ))
+                    }
+                    Err(st_err) => Err(ForkError::new(
+                        ForkOutcome::Unknown,
+                        err.context(format!("fork-ack and status failed: {st_err}")),
+                    )),
                 }
             }
         }
     }
 
-    async fn abort_fork(&self, operation_id: &str) -> Result<()> {
-        self.control_op("fork-abort", operation_id).await?;
-        Ok(())
+    /// Retry Abort until terminal AbortedReaped / NeverCreated or Unknown.
+    async fn abort_until_terminal(&self, operation_id: &str) -> Result<ForkOutcome, anyhow::Error> {
+        let mut last = ForkOutcome::Unknown;
+        for _ in 0..3 {
+            match self.control_op("fork-abort", operation_id).await {
+                Ok(body) => {
+                    last = body
+                        .outcome
+                        .as_deref()
+                        .map(ForkOutcome::from_php)
+                        .unwrap_or(if body.ok && body.reaped == Some(true) {
+                            ForkOutcome::AbortedReaped
+                        } else if body.ok {
+                            ForkOutcome::NeverCreated
+                        } else {
+                            ForkOutcome::Unknown
+                        });
+                    if last.allows_cold_fallback() || last == ForkOutcome::Committed {
+                        // Committed tombstone: do not kill; treat as Unknown for fallback.
+                        if last == ForkOutcome::Committed {
+                            return Ok(ForkOutcome::Unknown);
+                        }
+                        return Ok(last);
+                    }
+                }
+                Err(err) => {
+                    warn!(%err, %operation_id, "fork-abort attempt failed");
+                    last = ForkOutcome::Unknown;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(last)
     }
 
-    async fn ack_fork(&self, operation_id: &str) -> Result<()> {
-        self.control_op("fork-ack", operation_id).await?;
-        Ok(())
+    fn forget_if_terminal(&self, operation_id: &str, outcome: &ForkOutcome) {
+        if matches!(
+            outcome,
+            ForkOutcome::AbortedReaped
+                | ForkOutcome::NeverCreated
+                | ForkOutcome::Committed
+        ) {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(operation_id);
+        }
     }
 
-    async fn control_op(&self, control: &str, operation_id: &str) -> Result<()> {
+    async fn control_op(&self, control: &str, operation_id: &str) -> Result<ForkControlBody> {
         let mut headers = HashMap::new();
         headers.insert("rearm-fork-op".into(), operation_id.to_string());
         let frame = RequestFrame {
@@ -275,36 +572,56 @@ impl DonorHandle {
                 return Err(anyhow!("donor {control} timed out for op={operation_id}"));
             }
         };
-        if response.status != 200 {
+        let parsed: ForkControlBody = serde_json::from_slice(&response.body)
+            .context(format!("parse donor {control} JSON"))?;
+        if response.status != 200 && response.status != 409 && response.status != 404 {
             return Err(anyhow!(
                 "donor {control} status={} body={}",
                 response.status,
                 String::from_utf8_lossy(&response.body)
             ));
         }
-        let parsed: ForkControlAckBody = serde_json::from_slice(&response.body)
-            .context(format!("parse donor {control} JSON"))?;
-        if !parsed.ok {
-            return Err(anyhow!(
-                "donor {control} failed: {}",
-                parsed.error.unwrap_or_else(|| "unknown".into())
-            ));
-        }
-        if control == "fork-abort" && parsed.reaped == Some(false) {
-            warn!(
-                %operation_id,
-                "donor abort reported unreaped child; monitor/quarantine must reconcile"
-            );
-        }
-        Ok(())
+        Ok(parsed)
     }
 
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<(), anyhow::Error> {
+        // Abort all durable pending ops before stopping donor.
+        let ops: Vec<String> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let mut dirty = false;
+        for op in ops {
+            match self.abort_until_terminal(&op).await {
+                Ok(out) if out.allows_cold_fallback() => {
+                    self.forget_if_terminal(&op, &out);
+                }
+                Ok(out) => {
+                    warn!(%op, ?out, "donor shutdown: pending fork not terminal");
+                    dirty = true;
+                }
+                Err(err) => {
+                    warn!(%op, %err, "donor shutdown: abort failed");
+                    dirty = true;
+                }
+            }
+        }
         let mut donor = self.inner.lock().await;
         if let Err(err) = donor.shutdown().await {
-            warn!(%err, "donor shutdown incomplete");
+            warn!(%err, "donor worker shutdown incomplete");
+            dirty = true;
         }
         self.effective.store(false, Ordering::Relaxed);
+        if dirty || self.pending_ops() > 0 {
+            return Err(anyhow!(
+                "donor shutdown incomplete (pending_ops={})",
+                self.pending_ops()
+            ));
+        }
+        Ok(())
     }
 
     /// Snapshot for `/__rearm/metrics`: pid + liveness (+ RSS when available).
@@ -317,30 +634,84 @@ impl DonorHandle {
     }
 }
 
+/// Error from warm fork that carries whether cold fallback is allowed.
+#[derive(Debug)]
+pub struct ForkError {
+    pub outcome: ForkOutcome,
+    pub source: anyhow::Error,
+}
+
+impl ForkError {
+    fn new(outcome: ForkOutcome, source: anyhow::Error) -> Self {
+        Self { outcome, source }
+    }
+}
+
+impl std::fmt::Display for ForkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (outcome={:?})", self.source, self.outcome)
+    }
+}
+
+impl std::error::Error for ForkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
 /// Boot `target` via warm fork when donor is effective; otherwise cold spawn.
 ///
-/// Cold fallback runs only after a confirmed Abort (or when no donor).
+/// Cold fallback runs **only** after AbortedReaped or NeverCreated.
 pub async fn start_worker(target: &mut Worker, donor: &Option<DonorHandle>) -> Result<()> {
     if let Some(donor) = donor {
         if donor.is_effective() {
             match donor.fork_into(target).await {
                 Ok(()) => return Ok(()),
-                Err(err) => {
+                Err(ForkError { outcome, source }) => {
                     warn!(
                         worker = target.id,
-                        %err,
-                        "warm fork failed; falling back to cold spawn"
+                        ?outcome,
+                        err = %source,
+                        "warm fork failed"
                     );
-                    donor.record_fallback();
-                    if target.owns_process() {
+                    if !outcome.allows_cold_fallback() || target.owns_process() {
+                        donor.record_fallback();
                         return Err(anyhow!(
-                            "warm fork left slot {} owned/quarantined; refusing cold spawn",
-                            target.id
+                            "warm fork outcome={outcome:?} refuses cold spawn: {source}"
                         ));
                     }
+                    donor.record_fallback();
+                    warn!(
+                        worker = target.id,
+                        "warm fork aborted/reaped; falling back to cold spawn"
+                    );
                 }
             }
         }
     }
     target.start().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_fallback_only_for_terminal_safe_outcomes() {
+        assert!(ForkOutcome::AbortedReaped.allows_cold_fallback());
+        assert!(ForkOutcome::NeverCreated.allows_cold_fallback());
+        assert!(!ForkOutcome::Pending.allows_cold_fallback());
+        assert!(!ForkOutcome::Committed.allows_cold_fallback());
+        assert!(!ForkOutcome::Unknown.allows_cold_fallback());
+    }
+
+    #[test]
+    fn php_outcome_strings_map() {
+        assert_eq!(
+            ForkOutcome::from_php("aborted_reaped"),
+            ForkOutcome::AbortedReaped
+        );
+        assert_eq!(ForkOutcome::from_php("committed"), ForkOutcome::Committed);
+        assert_eq!(ForkOutcome::from_php("bogus"), ForkOutcome::Unknown);
+    }
 }
