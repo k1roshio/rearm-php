@@ -268,7 +268,7 @@ async fn handle_connection(
             accepted = h3_conn.accept() => {
                 match accepted {
                     Ok(Some(resolver)) => {
-                        let (req, stream) = resolve
+                        let (req, stream) = resolver
                             .resolve_request()
                             .await
                             .context("resolve h3 request")?;

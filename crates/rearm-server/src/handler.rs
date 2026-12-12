@@ -406,7 +406,7 @@ async fn dispatch_php(
             if msg.contains("too large") || msg.contains("too many parts") {
                 anyhow::anyhow!("multipart payload too large: {msg}")
             } else {
-                er
+                err
             }
         })?;
         (
@@ -494,7 +494,7 @@ async fn dispatch_php_prepared(
             if msg.contains("too large") || msg.contains("too many parts") {
                 anyhow::anyhow!("multipart payload too large: {msg}")
             } else {
-                er
+                err
             }
         })?;
         // Raw buffer is gone; keep ingress for remaining form strings only.

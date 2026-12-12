@@ -1,7 +1,7 @@
 //! Shared warm PHP donor: boots Laravel once, then `pcntl_fork`s children for scale-up.
 
 use crate::config::Config;
-use crate::process::{ProcessHandle, ProcessRegistry};
+use crate::process::ProcessRegistry;
 use crate::worker::Worker;
 use anyhow::{anyhow, Context, Result};
 use rearm_protocol::RequestFrame;
@@ -116,17 +116,12 @@ impl DonorHandle {
             .pid
             .ok_or_else(|| anyhow!("donor fork ok but missing pid"))?;
 
-        if let Err(err) = target
+        // attach_forked registers before connect and force-kills via the registry
+        // on failure — never rebuild a kill handle from a bare PID here.
+        target
             .attach_forked(pid)
             .await
             .with_context(|| format!("connect to forked worker pid={pid}"))
-        {
-            // attach_forked already force-kills on connect failure; identity-safe
-            // second attempt covers races where registration was cleared first.
-            let _ = ProcessHandle::from_pid(pid).kill_if_same();
-            return Err(err);
-        }
-        Ok(())
     }
 
     pub async fn shutdown(&self) {

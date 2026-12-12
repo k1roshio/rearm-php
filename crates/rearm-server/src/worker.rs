@@ -1,6 +1,6 @@
-use crate::process::{ProcessHandle, ProcessRegistry};
+use crate::process::ProcessRegistry;
 use crate::protocol_io::{read_response, write_frame, write_request};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use rearm_protocol::RequestFrame;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,8 +10,6 @@ use tokio::process::Child;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-#[cfg(unix)]
-use anyhow::Context;
 #[cfg(unix)]
 use std::process::Stdio;
 #[cfg(unix)]
@@ -83,12 +81,15 @@ impl Worker {
             .or_else(|| self.child.as_ref().and_then(|c| c.id()))
     }
 
-    fn publish_process(&self) {
-        if let Some(pid) = self.pid() {
-            self.processes.register(self.id, pid);
-        } else {
+    fn publish_process(&self) -> Result<()> {
+        let Some(pid) = self.pid() else {
             self.processes.clear(self.id);
-        }
+            return Err(anyhow!("worker {} has no pid to register", self.id));
+        };
+        self.processes
+            .register(self.id, pid)
+            .map_err(|err| anyhow!("register process identity pid={pid}: {err}"))?;
+        Ok(())
     }
 
     /// Spawn the PHP process and wait until the socket accepts connections.
@@ -157,7 +158,10 @@ impl Worker {
             self.requests_handled = 0;
             self.stream = None;
             // Register before connect retry so force-kill can find the child.
-            self.publish_process();
+            if let Err(err) = self.publish_process() {
+                self.force_kill();
+                return Err(err);
+            }
 
             match self.connect_with_retry(Duration::from_secs(10)).await {
                 Ok(()) => Ok(()),
@@ -187,7 +191,10 @@ impl Worker {
             self.cached_rss_mb = None;
             self.stream = None;
             // Register before connect retry so force-kill can find the child.
-            self.publish_process();
+            if let Err(err) = self.publish_process() {
+                self.force_kill();
+                return Err(err);
+            }
             match self.connect_with_retry(Duration::from_secs(10)).await {
                 Ok(()) => {
                     info!(worker = self.id, pid, "attached forked PHP worker");
@@ -356,17 +363,20 @@ impl Worker {
     /// Sync kill for cancellation paths (Drop). Clears stream and child handle.
     pub fn force_kill(&mut self) {
         self.stream = None;
+        // Cold-spawned workers: OS Child handle is authoritative ownership.
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
-        if let Some(pid) = self.forked_pid.take() {
-            // Forked workers are children of the PHP donor, not of this process.
-            // Do not waitpid here (ECHILD even while alive). Donor reaps via SIGCHLD.
-            if let Err(err) = ProcessHandle::from_pid(pid).kill_if_same() {
-                warn!(worker = self.id, pid, %err, "forked worker force-kill skipped");
-            }
+        // Forked workers have no Child — identity-safe kill via registry only.
+        // Never rebuild a handle from a stale numeric PID.
+        self.forked_pid = None;
+        if let Err(err) = self.processes.force_kill(self.id) {
+            warn!(worker = self.id, %err, "registry force-kill incomplete");
+            // Keep registry entry on failure; only clear when kill succeeded/gone.
+        } else {
+            // force_kill already cleared on success/gone; ensure clear if empty.
+            self.processes.clear(self.id);
         }
-        self.processes.clear(self.id);
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&self.sock_path);

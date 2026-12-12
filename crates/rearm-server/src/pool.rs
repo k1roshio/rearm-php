@@ -272,6 +272,9 @@ impl PoolInner {
     /// Reserve and start up to `want` stopped workers in parallel.
     /// Returns successfully started ids (may be fewer than want).
     async fn scale_up_burst(self: &Arc<Self>, want: usize) -> Vec<usize> {
+        if self.draining.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         let want = want.max(1).min(self.scale_up_batch);
         let ids: Vec<usize> = {
             let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
@@ -721,7 +724,13 @@ impl WorkerPool {
                     if recycle {
                         let mut worker = inner.slots[lease.id()].lock().await;
                         info!(worker = lease.id(), "recycling worker after request");
-                        if let Err(err) = restart_worker(&mut worker, &inner.donor).await {
+                        if let Err(err) = restart_worker(
+                            &mut worker,
+                            &inner.donor,
+                            !inner.draining.load(Ordering::Acquire),
+                        )
+                        .await
+                        {
                             error!(worker = lease.id(), %err, "failed to recycle worker");
                         }
                     }
@@ -746,12 +755,12 @@ impl WorkerPool {
 
     pub async fn metrics(&self) -> PoolMetrics {
         let inner = &self.inner;
-        let started_flags = inne
+        let started_flags = inner
             .started
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let free_ids: std::collections::HashSet<usize> = inne
+        let free_ids: std::collections::HashSet<usize> = inner
             .free
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -880,7 +889,7 @@ impl WorkerPool {
 
                 // Recover warm capacity after failed initial boots.
                 if inner.started_count() < inner.min_workers {
-                    let want = inne
+                    let want = inner
                         .min_workers
                         .saturating_sub(inner.started_count())
                         .min(inner.scale_up_batch)
@@ -892,7 +901,7 @@ impl WorkerPool {
                     inner.signal_wake();
                 }
 
-                let started = inne
+                let started = inner
                     .started
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -904,9 +913,12 @@ impl WorkerPool {
                     let Ok(mut worker) = slot.try_lock() else {
                         continue;
                     };
+                    let allow_start = !inner.draining.load(Ordering::Acquire);
                     if worker.has_exited() {
                         warn!(worker = id, "monitor: worker exited; restarting");
-                        if let Err(err) = restart_worker(&mut worker, &inner.donor).await {
+                        if let Err(err) =
+                            restart_worker(&mut worker, &inner.donor, allow_start).await
+                        {
                             error!(worker = id, %err, "monitor restart failed");
                             let mut flags = inner.started.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(slot) = flags.get_mut(id) {
@@ -923,7 +935,9 @@ impl WorkerPool {
                             rss_mb = ?worker.cached_rss_mb,
                             "monitor: recycling idle worker"
                         );
-                        if let Err(err) = restart_worker(&mut worker, &inner.donor).await {
+                        if let Err(err) =
+                            restart_worker(&mut worker, &inner.donor, allow_start).await
+                        {
                             error!(worker = id, %err, "monitor recycle failed");
                         }
                     }
@@ -936,7 +950,7 @@ impl WorkerPool {
         self.begin_drain();
         info!(pool = %self.inner.name, "shutting down worker pool");
         let started = self
-            .inne
+            .inner
             .started
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -961,23 +975,12 @@ impl WorkerPool {
                     pool = %self.inner.name,
                     "pool shutdown timed out; forcing worker stop"
                 );
-                let started = self
-                    .inne
-                    .started
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                // Sync force path only — never await per-worker shutdown past the
+                // absolute deadline (would scale with worker count).
                 for (id, slot) in self.inner.slots.iter().enumerate() {
-                    // Also attempt slots that may be Starting (registered before connect)
-                    // even if started flags flipped — registry is source of truth.
                     if let Ok(mut worker) = slot.try_lock() {
-                        if started.get(id).copied().unwrap_or(false)
-                            || self.inner.processes.get_pid(id).is_some()
-                        {
-                            worker.shutdown().await;
-                        }
-                    } else if self.inner.processes.get_pid(id).is_some() {
-                        // Busy IPC mutex — identity-safe kill via registry.
+                        worker.force_kill();
+                    } else {
                         match self.inner.processes.force_kill(id) {
                             Ok(()) => warn!(
                                 pool = %self.inner.name,
@@ -1322,8 +1325,15 @@ fn path_matches(path: &str, pattern: &str) -> bool {
     path == pattern || path.starts_with(&format!("{pattern}/"))
 }
 
-async fn restart_worker(worker: &mut Worker, donor: &Option<DonorHandle>) -> Result<()> {
+async fn restart_worker(
+    worker: &mut Worker,
+    donor: &Option<DonorHandle>,
+    allow_start: bool,
+) -> Result<()> {
     worker.shutdown().await;
+    if !allow_start {
+        return Err(anyhow!("pool draining; refusing worker start"));
+    }
     start_worker(worker, donor).await
 }
 
@@ -1334,9 +1344,10 @@ async fn run_on_worker(
     id: usize,
     request: RequestFrame,
 ) -> Result<(ResponseFrame, bool)> {
+    let allow_start = !inner.draining.load(Ordering::Acquire);
     let mut worker = inner.slots[id].lock().await;
     if worker.has_exited() {
-        restart_worker(&mut worker, &inner.donor).await?;
+        restart_worker(&mut worker, &inner.donor, allow_start).await?;
         {
             let mut flags = inner.started.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = flags.get_mut(id) {
@@ -1350,20 +1361,20 @@ async fn run_on_worker(
             // Request-count recycle only here; RSS uses the monitor cache.
             let recycle = worker.needs_recycle(0, inner.max_requests)
                 || (inner.memory_limit_mb > 0
-                    && worke
+                    && worker
                         .cached_rss_mb
                         .is_some_and(|rss| rss >= inner.memory_limit_mb));
             Ok((response, recycle))
         }
         Ok(Err(err)) => {
             worker.stream = None;
-            let _ = restart_worker(&mut worker, &inner.donor).await;
+            let _ = restart_worker(&mut worker, &inner.donor, allow_start).await;
             Err(err)
         }
         Err(_) => {
             warn!(worker = id, "PHP worker handle timed out; restarting");
             worker.stream = None;
-            let _ = restart_worker(&mut worker, &inner.donor).await;
+            let _ = restart_worker(&mut worker, &inner.donor, allow_start).await;
             Err(anyhow!("PHP worker timed out after 30s"))
         }
     }
