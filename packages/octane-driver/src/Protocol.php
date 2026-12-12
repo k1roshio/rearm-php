@@ -200,16 +200,143 @@ final class Protocol
     }
 
     /**
+     * Donor control path: assemble one frame with stream_select + absolute deadline.
+     * Returns null on idle timeout (no bytes yet). Throws on hard errors / frame deadline.
+     *
+     * @param  resource  $stream
+     * @param  callable(): void  $onTick  called on each idle select (reaper)
+     */
+    public function readFrameUntil($stream, int $absoluteDeadlineNs, int $idleSelectUs, callable $onTick): ?string
+    {
+        $header = '';
+        while (strlen($header) < 4) {
+            if (hrtime(true) >= $absoluteDeadlineNs) {
+                throw new RuntimeException('Timed out reading protocol frame header.');
+            }
+            $chunk = $this->readAvailable($stream, 4 - strlen($header), $idleSelectUs, $onTick, $absoluteDeadlineNs);
+            if ($chunk === null) {
+                if ($header === '') {
+                    return null; // idle: no frame started
+                }
+                continue; // partial header — keep waiting until absolute deadline
+            }
+            $header .= $chunk;
+        }
+
+        $length = unpack('N', $header)[1];
+        if ($length > self::MAX_FRAME_SIZE) {
+            throw new RuntimeException("Frame length {$length} exceeds maximum ".self::MAX_FRAME_SIZE);
+        }
+        if ($length === 0) {
+            return '';
+        }
+
+        $body = '';
+        while (strlen($body) < $length) {
+            if (hrtime(true) >= $absoluteDeadlineNs) {
+                throw new RuntimeException('Timed out reading protocol frame body.');
+            }
+            $chunk = $this->readAvailable(
+                $stream,
+                $length - strlen($body),
+                $idleSelectUs,
+                $onTick,
+                $absoluteDeadlineNs,
+            );
+            if ($chunk === null) {
+                continue;
+            }
+            $body .= $chunk;
+        }
+
+        return $body;
+    }
+
+    /**
+     * @param  resource  $stream
+     * @param  callable(): void  $onTick
+     */
+    private function readAvailable(
+        $stream,
+        int $max,
+        int $idleSelectUs,
+        callable $onTick,
+        int $absoluteDeadlineNs,
+    ): ?string {
+        while (true) {
+            if (hrtime(true) >= $absoluteDeadlineNs) {
+                throw new RuntimeException('Timed out waiting for protocol frame data.');
+            }
+            $read = [$stream];
+            $write = null;
+            $except = null;
+            if (! is_resource($stream)) {
+                throw new RuntimeException('Protocol stream is not a resource.');
+            }
+            $n = @stream_select($read, $write, $except, 0, $idleSelectUs);
+            if ($n === false) {
+                $onTick();
+                $meta = @stream_get_meta_data($stream);
+                if (! empty($meta['eof']) || ! is_resource($stream)) {
+                    throw new RuntimeException('Fatal stream_select failure on protocol read.');
+                }
+                // Transient select failure: brief pause then retry until absolute deadline.
+                usleep(1_000);
+                continue;
+            }
+            if ($n === 0 || $read === []) {
+                $onTick();
+
+                return null;
+            }
+
+            $chunk = @fread($stream, $max);
+            if ($chunk === false) {
+                throw new RuntimeException('Socket read failed while reading protocol frame.');
+            }
+            if ($chunk === '') {
+                $meta = stream_get_meta_data($stream);
+                if (! empty($meta['eof'])) {
+                    throw new RuntimeException('Socket closed while reading protocol frame.');
+                }
+                $onTick();
+
+                return null;
+            }
+
+            return $chunk;
+        }
+    }
+
+    /**
      * Write a pre-framed buffer (already includes length prefix) to a stream.
      *
      * @param  resource  $stream
      */
     public function writeFrame($stream, string $framed): void
     {
+        $this->writeFrameUntil($stream, $framed, hrtime(true) + 5_000_000_000, static function (): void {});
+    }
+
+    /**
+     * Donor control path: write with select + reaper ticks + absolute deadline.
+     *
+     * @param  resource  $stream
+     * @param  callable(): void  $onTick
+     */
+    public function writeFrameUntil($stream, string $framed, int $absoluteDeadlineNs, callable $onTick): void
+    {
         $written = 0;
         $length = strlen($framed);
 
         while ($written < $length) {
+            if (hrtime(true) >= $absoluteDeadlineNs) {
+                throw new RuntimeException('Timed out writing protocol frame to socket.');
+            }
+            if (! is_resource($stream)) {
+                throw new RuntimeException('Protocol stream is not a resource.');
+            }
+
             $chunk = $written === 0 ? $framed : substr($framed, $written);
             $n = @fwrite($stream, $chunk);
 
@@ -225,9 +352,17 @@ final class Protocol
                 $read = null;
                 $write = [$stream];
                 $except = null;
-                $selected = @stream_select($read, $write, $except, 5);
-                if ($selected === false || $selected === 0 || $write === []) {
-                    throw new RuntimeException('Failed writing protocol frame to socket (peer not reading).');
+                $selected = @stream_select($read, $write, $except, 0, 200_000);
+                $onTick();
+                if ($selected === false) {
+                    if (! is_resource($stream) || ! empty(stream_get_meta_data($stream)['eof'])) {
+                        throw new RuntimeException('Fatal stream_select failure on protocol write.');
+                    }
+                    usleep(1_000);
+                    continue;
+                }
+                if ($selected === 0 || $write === []) {
+                    continue;
                 }
 
                 continue;

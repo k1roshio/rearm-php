@@ -18,7 +18,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::{info, warn};
@@ -72,6 +72,8 @@ struct PendingFork {
     /// Child PID from FORK response (for pin/ACK identity checks).
     #[allow(dead_code)]
     child_pid: Option<u32>,
+    /// Wall clock for reconciler age / backlog metrics.
+    created_at: Instant,
 }
 
 /// Process-wide donor used by every WorkerPool (short and long).
@@ -256,10 +258,24 @@ impl DonorHandle {
         };
         if let Err(err) = handle.negotiate_hello().await {
             // Startup transaction: HELLO failure must not leave an orphan donor.
-            let mut donor = handle.inner.lock().await;
-            let _ = donor.shutdown().await;
-            drop(donor);
             handle.effective.store(false, Ordering::Relaxed);
+            let shutdown_res = {
+                let mut donor = handle.inner.lock().await;
+                donor.shutdown().await
+            };
+            if let Err(shutdown_err) = shutdown_res {
+                warn!(
+                    %shutdown_err,
+                    "HELLO failure: graceful donor shutdown incomplete; force killing"
+                );
+                let mut donor = handle.inner.lock().await;
+                if let Err(kill_err) = donor.force_kill_and_reap().await {
+                    warn!(%kill_err, "HELLO failure: force kill/reap failed");
+                    return Err(err).context(format!(
+                        "donor HELLO epoch negotiation; cleanup also failed: {kill_err}"
+                    ));
+                }
+            }
             return Err(err).context("donor HELLO epoch negotiation");
         }
         {
@@ -271,7 +287,52 @@ impl DonorHandle {
                 "PHP donor ready (fork scale-up enabled)"
             );
         }
+        handle.spawn_reconciler();
         Ok(handle)
+    }
+
+    /// Background owner for abandoned / Unknown pending ops (cancel-safe).
+    fn spawn_reconciler(&self) {
+        let donor = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if !donor.is_effective() {
+                    break;
+                }
+                let stale: Vec<String> = {
+                    let pending = donor.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    pending
+                        .iter()
+                        .filter(|(_, p)| p.created_at.elapsed() > Duration::from_secs(30))
+                        .map(|(op, _)| op.clone())
+                        .collect()
+                };
+                for op in stale {
+                    match donor.abort_until_terminal(&op).await {
+                        Ok(out) if out.allows_cold_fallback() => {
+                            let mut pending =
+                                donor.pending.lock().unwrap_or_else(|e| e.into_inner());
+                            pending.remove(&op);
+                            info!(%op, ?out, "reconciler retired stale fork op");
+                            let d = donor.clone();
+                            let op2 = op.clone();
+                            tokio::spawn(async move {
+                                let _ = d.control_op("fork-forget", &op2).await;
+                            });
+                        }
+                        Ok(out) => {
+                            warn!(%op, ?out, "reconciler: stale op not terminal");
+                        }
+                        Err(err) => {
+                            warn!(%op, %err, "reconciler abort failed");
+                        }
+                    }
+                }
+            }
+        });
     }
 
     async fn negotiate_hello(&self) -> Result<()> {
@@ -287,10 +348,18 @@ impl DonorHandle {
             control: Some("hello".into()),
         };
         let mut donor = self.inner.lock().await;
-        let response = timeout(Duration::from_secs(5), donor.handle(&frame))
-            .await
-            .map_err(|_| anyhow!("donor HELLO timed out"))?
-            .context("donor HELLO")?;
+        let response = match timeout(Duration::from_secs(5), donor.handle(&frame)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => {
+                // Drop stream so a restart/shutdown never misassociates a partial response.
+                donor.stream = None;
+                return Err(err).context("donor HELLO");
+            }
+            Err(_) => {
+                donor.stream = None;
+                return Err(anyhow!("donor HELLO timed out"));
+            }
+        };
         drop(donor);
         if response.status != 200 {
             return Err(anyhow!("donor HELLO status={}", response.status));
@@ -358,9 +427,7 @@ impl DonorHandle {
         {
             Ok(_) => Ok(()),
             Err(prev) if prev == epoch => Ok(()),
-            Err(prev) => Err(anyhow!(
-                "donor epoch mismatch: wire={epoch} session={prev}"
-            )),
+            Err(prev) => Err(anyhow!("donor epoch mismatch: wire={epoch} session={prev}")),
         }
     }
 
@@ -418,10 +485,7 @@ impl DonorHandle {
     }
 
     pub fn pending_ops(&self) -> usize {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn record_fallback(&self) {
@@ -473,6 +537,7 @@ impl DonorHandle {
                     sock: sock.clone(),
                     fork_sent: false,
                     child_pid: None,
+                    created_at: Instant::now(),
                 },
             );
         }
@@ -588,11 +653,9 @@ impl DonorHandle {
         };
 
         // Envelope before any outcome trust (including NeverCreated / tombstone).
-        if let Err(err) = self.validate_fork_envelope(
-            &operation_id,
-            parsed.operation_id.as_deref(),
-            parsed.epoch,
-        ) {
+        if let Err(err) =
+            self.validate_fork_envelope(&operation_id, parsed.operation_id.as_deref(), parsed.epoch)
+        {
             let outcome = self
                 .abort_until_terminal(&operation_id)
                 .await
@@ -649,8 +712,7 @@ impl DonorHandle {
                 .as_deref()
                 .map(ForkOutcome::from_php)
                 .unwrap_or(ForkOutcome::Unknown);
-            let outcome = if php_out == ForkOutcome::NeverCreated && parsed.reaped == Some(true)
-            {
+            let outcome = if php_out == ForkOutcome::NeverCreated && parsed.reaped == Some(true) {
                 ForkOutcome::NeverCreated
             } else {
                 self.abort_until_terminal(&operation_id)
@@ -785,10 +847,7 @@ impl DonorHandle {
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
                 let outcome = self.finish_propagating(target, &operation_id, outcome);
-                return Err(ForkError::new(
-                    outcome,
-                    err.context("fork-pin failed"),
-                ));
+                return Err(ForkError::new(outcome, err.context("fork-pin failed")));
             }
         }
 
@@ -820,9 +879,10 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(prior);
+                    // Propagate applied terminal outcome when token matched; else Unknown.
                     let abort_out = self.finish_propagating(target, &operation_id, abort_out);
                     Err(ForkError::new(
-                        ForkOutcome::Unknown,
+                        abort_out,
                         anyhow!("fork ACK/STATUS not committed (outcome={abort_out:?})"),
                     ))
                 }
@@ -833,11 +893,22 @@ impl DonorHandle {
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
                 let outcome = self.finish_propagating(target, &operation_id, outcome);
-                Err(ForkError::new(
-                    outcome,
-                    err.context("fork connect failed"),
-                ))
+                Err(ForkError::new(outcome, err.context("fork connect failed")))
             }
+        }
+    }
+
+    fn expected_child_pid(&self, operation_id: &str) -> Option<u32> {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.get(operation_id).and_then(|p| p.child_pid)
+    }
+
+    /// Reject wire proof when PID disagrees with the owned pending child.
+    fn pid_matches_pending(&self, operation_id: &str, body_pid: Option<u32>) -> bool {
+        match (self.expected_child_pid(operation_id), body_pid) {
+            (Some(expected), Some(got)) => expected == got,
+            (None, _) => true, // NeverCreated / pre-pid paths
+            (Some(_), None) => false,
         }
     }
 
@@ -851,6 +922,16 @@ impl DonorHandle {
                     ControlKind::Ack,
                 );
                 if outcome == ForkOutcome::Committed {
+                    if !self.pid_matches_pending(operation_id, body.pid) {
+                        return Err(ForkError::new(
+                            ForkOutcome::Unknown,
+                            anyhow!(
+                                "fork-ack pid mismatch expected={:?} got={:?}",
+                                self.expected_child_pid(operation_id),
+                                body.pid
+                            ),
+                        ));
+                    }
                     return Ok(ForkOutcome::Committed);
                 }
                 match self.control_op("fork-status", operation_id).await {
@@ -862,6 +943,16 @@ impl DonorHandle {
                             ControlKind::Status,
                         );
                         if st_out == ForkOutcome::Committed {
+                            if !self.pid_matches_pending(operation_id, st.pid) {
+                                return Err(ForkError::new(
+                                    ForkOutcome::Unknown,
+                                    anyhow!(
+                                        "fork-status pid mismatch expected={:?} got={:?}",
+                                        self.expected_child_pid(operation_id),
+                                        st.pid
+                                    ),
+                                ));
+                            }
                             return Ok(ForkOutcome::Committed);
                         }
                         Err(ForkError::new(
@@ -884,6 +975,16 @@ impl DonorHandle {
                         ControlKind::Status,
                     );
                     if st_out == ForkOutcome::Committed {
+                        if !self.pid_matches_pending(operation_id, st.pid) {
+                            return Err(ForkError::new(
+                                ForkOutcome::Unknown,
+                                anyhow!(
+                                    "fork-status pid mismatch expected={:?} got={:?}",
+                                    self.expected_child_pid(operation_id),
+                                    st.pid
+                                ),
+                            ));
+                        }
                         return Ok(ForkOutcome::Committed);
                     }
                     Err(ForkError::new(
@@ -930,7 +1031,11 @@ impl DonorHandle {
         Ok(last)
     }
 
-    fn finish_op_committed(&self, target: &mut Worker, operation_id: &str) -> Result<(), anyhow::Error> {
+    fn finish_op_committed(
+        &self,
+        target: &mut Worker,
+        operation_id: &str,
+    ) -> Result<(), anyhow::Error> {
         let slot_key = target.slot_key();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1004,7 +1109,8 @@ impl DonorHandle {
         Ok(())
     }
 
-    /// Apply terminal outcome to this slot only when the token still matches.
+    /// Apply abort/failure terminal outcome when the token still matches.
+    /// Committed must use [`Self::finish_op_committed`] — never here.
     /// Returns Err(StaleCompletion) without mutating pending/worker/socket/metrics.
     fn finish_op(
         &self,
@@ -1012,10 +1118,15 @@ impl DonorHandle {
         operation_id: &str,
         outcome: ForkOutcome,
     ) -> Result<(), anyhow::Error> {
+        if matches!(outcome, ForkOutcome::Committed) {
+            return Err(anyhow!(
+                "StaleCompletion: Committed forbidden in abort-finisher op={operation_id}"
+            ));
+        }
         let slot_key = target.slot_key();
         let terminal = matches!(
             outcome,
-            ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated | ForkOutcome::Committed
+            ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated
         );
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1265,14 +1376,37 @@ mod tests {
     fn control_parse_fail_closed() {
         let op = "op-1";
         assert_eq!(
-            parse_control_outcome(op, None, &body(None, "committed", None, true, Some(true), None, Some(1), None), ControlKind::Ack),
+            parse_control_outcome(
+                op,
+                None,
+                &body(
+                    None,
+                    "committed",
+                    None,
+                    true,
+                    Some(true),
+                    None,
+                    Some(1),
+                    None
+                ),
+                ControlKind::Ack
+            ),
             ForkOutcome::Unknown
         );
         assert_eq!(
             parse_control_outcome(
                 op,
                 Some(1),
-                &body(Some(op), "aborted_reaped", Some(1), true, None, Some(false), Some(1), None),
+                &body(
+                    Some(op),
+                    "aborted_reaped",
+                    Some(1),
+                    true,
+                    None,
+                    Some(false),
+                    Some(1),
+                    None
+                ),
                 ControlKind::Abort
             ),
             ForkOutcome::Unknown
@@ -1281,7 +1415,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 None,
-                &body(Some(op), "committed", None, true, Some(true), Some(false), Some(42), None),
+                &body(
+                    Some(op),
+                    "committed",
+                    None,
+                    true,
+                    Some(true),
+                    Some(false),
+                    Some(42),
+                    None
+                ),
                 ControlKind::Ack
             ),
             ForkOutcome::Unknown
@@ -1291,7 +1434,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 Some(9),
-                &body(Some(op), "committed", Some(1), true, Some(true), Some(false), Some(42), None),
+                &body(
+                    Some(op),
+                    "committed",
+                    Some(1),
+                    true,
+                    Some(true),
+                    Some(false),
+                    Some(42),
+                    None
+                ),
                 ControlKind::Ack
             ),
             ForkOutcome::Unknown
@@ -1300,7 +1452,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 Some(1),
-                &body(Some(op), "committed", Some(1), true, None, Some(false), Some(42), None),
+                &body(
+                    Some(op),
+                    "committed",
+                    Some(1),
+                    true,
+                    None,
+                    Some(false),
+                    Some(42),
+                    None
+                ),
                 ControlKind::Ack
             ),
             ForkOutcome::Unknown
@@ -1309,7 +1470,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 Some(1),
-                &body(Some(op), "committed", Some(1), true, None, Some(false), Some(42), None),
+                &body(
+                    Some(op),
+                    "committed",
+                    Some(1),
+                    true,
+                    None,
+                    Some(false),
+                    Some(42),
+                    None
+                ),
                 ControlKind::Status
             ),
             ForkOutcome::Committed
@@ -1318,7 +1488,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 Some(1),
-                &body(Some(op), "committed", Some(1), true, Some(true), Some(false), Some(42), None),
+                &body(
+                    Some(op),
+                    "committed",
+                    Some(1),
+                    true,
+                    Some(true),
+                    Some(false),
+                    Some(42),
+                    None
+                ),
                 ControlKind::Ack
             ),
             ForkOutcome::Committed
@@ -1328,7 +1507,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 Some(1),
-                &body(Some(op), "never_created", Some(1), true, None, None, None, None),
+                &body(
+                    Some(op),
+                    "never_created",
+                    Some(1),
+                    true,
+                    None,
+                    None,
+                    None,
+                    None
+                ),
                 ControlKind::Abort
             ),
             ForkOutcome::Unknown
@@ -1337,7 +1525,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 Some(1),
-                &body(Some(op), "never_created", Some(1), true, None, Some(true), None, None),
+                &body(
+                    Some(op),
+                    "never_created",
+                    Some(1),
+                    true,
+                    None,
+                    Some(true),
+                    None,
+                    None
+                ),
                 ControlKind::Abort
             ),
             ForkOutcome::NeverCreated
@@ -1347,7 +1544,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 Some(1),
-                &body(Some(op), "pending", Some(1), true, None, Some(false), Some(7), None),
+                &body(
+                    Some(op),
+                    "pending",
+                    Some(1),
+                    true,
+                    None,
+                    Some(false),
+                    Some(7),
+                    None
+                ),
                 ControlKind::Pin
             ),
             ForkOutcome::Unknown
@@ -1356,7 +1562,16 @@ mod tests {
             parse_control_outcome(
                 op,
                 Some(1),
-                &body(Some(op), "pending", Some(1), true, None, Some(false), Some(7), Some(false)),
+                &body(
+                    Some(op),
+                    "pending",
+                    Some(1),
+                    true,
+                    None,
+                    Some(false),
+                    Some(7),
+                    Some(false)
+                ),
                 ControlKind::Pin
             ),
             ForkOutcome::Pending

@@ -1,8 +1,8 @@
 use crate::process::{KillOutcome, ProcessRegistry, SpawnGate};
 use crate::protocol_io::{read_response, write_frame, write_request};
-use anyhow::{anyhow, Result};
 #[cfg(unix)]
 use anyhow::Context;
+use anyhow::{anyhow, Result};
 use rearm_protocol::RequestFrame;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

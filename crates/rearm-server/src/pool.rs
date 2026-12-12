@@ -319,7 +319,11 @@ impl SchedCore {
             }
             let eligible = self.occupied_count() - victims.len() > min_workers
                 && victims.len() < batch
-                && self.idle_since.get(id).and_then(|t| *t).is_some_and(|t| t.elapsed() >= idle_for);
+                && self
+                    .idle_since
+                    .get(id)
+                    .and_then(|t| *t)
+                    .is_some_and(|t| t.elapsed() >= idle_for);
             if eligible {
                 self.mark_starting(id);
                 victims.push(id);
@@ -1592,7 +1596,10 @@ impl PoolSet {
                 }
             }
         } else {
-            info!(effective_fork_scale = false, "fork scale-up disabled (cold spawn only)");
+            info!(
+                effective_fork_scale = false,
+                "fork scale-up disabled (cold spawn only)"
+            );
             None
         };
 
@@ -1740,10 +1747,7 @@ impl PoolSet {
         let (cpu_pct, host_cpus) = sample_cpu(&pids);
         let cpu_pct = (cpu_pct * 10.0).round() / 10.0;
 
-        let effective_fork = self
-            .donor
-            .as_ref()
-            .is_some_and(|d| d.is_effective());
+        let effective_fork = self.donor.as_ref().is_some_and(|d| d.is_effective());
         let (fork_ops, fork_fallbacks) = self
             .donor
             .as_ref()

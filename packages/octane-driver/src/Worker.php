@@ -120,6 +120,23 @@ final class Worker
     /** Monotonic last forced reaper sweep (ns) for idle children without a new signal. */
     private int $lastReaperSweepNs = 0;
 
+    /**
+     * PIDs whose waitpid returned no_child/error — never target-wait/kill again.
+     *
+     * @var array<int, true>
+     */
+    private array $identityLostPids = [];
+
+    /**
+     * Pending ops with identity-lost PIDs (op_id → true). Not terminal proof.
+     *
+     * @var array<string, true>
+     */
+    private array $identityLostOps = [];
+
+    /** Absolute frame deadline for donor control reads (ns). */
+    private const DONOR_FRAME_DEADLINE_NS = 30_000_000_000;
+
     public function __construct(
         private readonly string $appRoot,
         /** Mutable: forked children rebind to a new UDS path. */
@@ -160,28 +177,35 @@ final class Worker
         }
         $server = $this->listen();
 
+        $isDonor = $this->isDonorProcess();
         try {
             while (! $this->shouldStop) {
-                // Bounded accept so idle donor still drains SIGCHLD / known children.
-                $connection = @stream_socket_accept($server, 0.2);
-                $this->drainReaper();
+                // Donor: bounded accept so idle reaper runs. Workers: blocking accept.
+                $connection = @stream_socket_accept($server, $isDonor ? 0.2 : -1);
+                if ($isDonor) {
+                    $this->drainReaper();
+                }
                 if ($connection === false) {
                     continue;
                 }
 
                 stream_set_blocking($connection, true);
-                // Keep-alive UDS: do not idle-timeout the Rust connection via stream
-                // timeout (that aborts framing). Use stream_select in serveConnection.
                 stream_set_timeout($connection, PHP_INT_MAX);
                 stream_set_write_buffer($connection, 0);
 
                 try {
-                    $this->serveConnection($connection, $server, $handler);
+                    if ($isDonor) {
+                        $this->serveDonorConnection($connection, $server, $handler);
+                    } else {
+                        $this->serveConnection($connection, $server, $handler);
+                    }
                 } finally {
                     if (is_resource($connection)) {
                         fclose($connection);
                     }
-                    $this->drainReaper();
+                    if ($isDonor) {
+                        $this->drainReaper();
+                    }
                 }
             }
         } finally {
@@ -353,6 +377,7 @@ final class Worker
             $this->pendingForks[$opId],
             $this->pendingAlreadyReaped[$opId],
             $this->pendingIdentityPinned[$opId],
+            $this->identityLostOps[$opId],
         );
         if (is_int($pid) && ($this->pendingPidIndex[$pid] ?? null) === $opId) {
             unset($this->pendingPidIndex[$pid]);
@@ -392,7 +417,24 @@ final class Worker
 
     private function hasKnownChildren(): bool
     {
-        return $this->pendingForks !== [] || $this->committedChildPids !== [];
+        foreach ($this->pendingForks as $opId => $pid) {
+            if (empty($this->identityLostOps[$opId]) && empty($this->identityLostPids[$pid])) {
+                return true;
+            }
+        }
+
+        return $this->committedChildPids !== [];
+    }
+
+    private function markIdentityLost(string $opId, int $pid): void
+    {
+        $this->identityLostOps[$opId] = true;
+        $this->identityLostPids[$pid] = true;
+        if (($this->pendingPidIndex[$pid] ?? null) === $opId) {
+            unset($this->pendingPidIndex[$pid]);
+        }
+        unset($this->committedChildPids[$pid]);
+        fwrite(STDERR, "[rearm-worker] donor identity-lost op={$opId} pid={$pid}\n");
     }
 
     /**
@@ -470,7 +512,15 @@ final class Worker
             if (! empty($this->pendingIdentityPinned[$opId])) {
                 continue;
             }
-            if (! empty($this->pendingAlreadyReaped[$opId]) || ! is_int($pid)) {
+            if (! empty($this->pendingAlreadyReaped[$opId]) || ! empty($this->identityLostOps[$opId])) {
+                continue;
+            }
+            if (! is_int($pid) || ! empty($this->identityLostPids[$pid])) {
+                continue;
+            }
+            // Reverse index must still own this PID before targeted wait.
+            if (($this->pendingPidIndex[$pid] ?? null) !== $opId) {
+                $this->markIdentityLost($opId, $pid);
                 continue;
             }
             $wait = $this->tryWaitPid($pid);
@@ -478,17 +528,31 @@ final class Worker
                 $this->markPendingReaped($opId, $pid);
             } elseif ($wait === 'interrupted') {
                 $interrupted = true;
+            } elseif ($wait === 'no_child' || $wait === 'error') {
+                $this->markIdentityLost($opId, $pid);
             }
-            // no_child/error: do not invent reaped.
         }
 
         foreach (array_keys($this->committedChildPids) as $pid) {
+            if (! empty($this->identityLostPids[$pid])) {
+                unset($this->committedChildPids[$pid]);
+                continue;
+            }
+            // Never sweep a PID that is currently pinned for another op.
+            $pinOp = $this->pendingPidIndex[$pid] ?? null;
+            if (is_string($pinOp) && ! empty($this->pendingIdentityPinned[$pinOp])) {
+                continue;
+            }
             $wait = $this->tryWaitPid($pid);
             if ($wait === 'reaped') {
                 unset($this->committedChildPids[$pid]);
                 fwrite(STDERR, "[rearm-worker] donor reaped committed child pid={$pid}\n");
             } elseif ($wait === 'interrupted') {
                 $interrupted = true;
+            } elseif ($wait === 'no_child' || $wait === 'error') {
+                unset($this->committedChildPids[$pid]);
+                $this->identityLostPids[$pid] = true;
+                fwrite(STDERR, "[rearm-worker] donor committed identity-lost pid={$pid}\n");
             }
         }
 
@@ -589,74 +653,26 @@ final class Worker
      * @param  resource  $server
      * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
      */
+    /**
+     * Regular HTTP worker path: efficient blocking framing (no select/reaper ticks).
+     *
+     * @param  resource  $connection
+     * @param  resource  $server
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     */
     private function serveConnection($connection, $server, callable $handler): void
     {
         while (! $this->shouldStop) {
-            $this->drainReaper();
-
-            // Wait for readable data with a short timeout so idle keep-alive still
-            // runs the reaper without aborting MessagePack framing mid-frame.
-            $read = [$connection];
-            $write = null;
-            $except = null;
-            $n = @stream_select($read, $write, $except, 0, 200_000);
-            if ($n === false) {
-                $this->drainReaper();
-                continue;
-            }
-            if ($n === 0) {
-                $this->drainReaper();
-                continue;
-            }
-
             try {
                 $payload = $this->protocol->readFrame($connection);
             } catch (Throwable) {
-                $this->drainReaper();
                 break;
             }
 
-            $this->drainReaper();
-
-            $request = $this->protocol->decodeRequest($payload);
-            $control = $request['control'] ?? null;
-            $shutdown = $control === 'shutdown';
-
-            if ($shutdown && $request['method'] === '' && $request['uri'] === '') {
-                $this->shouldStop = true;
-                break;
-            }
-
-            if ($control === 'hello') {
-                $response = $this->handleHelloControl();
-            } elseif ($control === 'fork') {
-                $forked = $this->handleForkControl($request, $server, $connection);
-                if ($forked === null) {
-                    // Child process: parent connection/server already closed; never return.
-                    exit(0);
-                }
-                $response = $forked;
-            } elseif ($control === 'fork-pin') {
-                $response = $this->handleForkPinControl($request);
-            } elseif ($control === 'fork-abort') {
-                $response = $this->handleForkAbortControl($request);
-            } elseif ($control === 'fork-ack') {
-                $response = $this->handleForkAckControl($request);
-            } elseif ($control === 'fork-status') {
-                $response = $this->handleForkStatusControl($request);
-            } elseif ($control === 'fork-forget') {
-                $response = $this->handleForkForgetControl($request);
-            } else {
-                try {
-                    $response = $handler($request);
-                } catch (Throwable $e) {
-                    $response = [
-                        'status' => 500,
-                        'headers' => ['content-type' => 'text/plain; charset=UTF-8'],
-                        'body' => 'Internal Server Error',
-                    ];
-                    fwrite(STDERR, '[rearm-worker] '.$e->getMessage()."\n".$e->getTraceAsString()."\n");
-                }
+            $response = $this->dispatchRequest($payload, $server, $connection, $handler);
+            if ($response === null) {
+                // Forked child took over.
+                return;
             }
 
             try {
@@ -665,12 +681,119 @@ final class Worker
                 fwrite(STDERR, '[rearm-worker] write failed: '.$e->getMessage()."\n");
                 break;
             }
+        }
+    }
 
-            if ($shutdown) {
-                $this->shouldStop = true;
+    /**
+     * Donor control path: incremental framing with absolute deadline + reaper ticks.
+     *
+     * @param  resource  $connection
+     * @param  resource  $server
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     */
+    private function serveDonorConnection($connection, $server, callable $handler): void
+    {
+        while (! $this->shouldStop) {
+            $this->drainReaper();
+            $deadline = hrtime(true) + self::DONOR_FRAME_DEADLINE_NS;
+            try {
+                $payload = $this->protocol->readFrameUntil(
+                    $connection,
+                    $deadline,
+                    200_000,
+                    fn () => $this->drainReaper(),
+                );
+            } catch (Throwable $e) {
+                fwrite(STDERR, '[rearm-worker] donor frame error: '.$e->getMessage()."\n");
+                $this->drainReaper();
                 break;
             }
+            if ($payload === null) {
+                // Idle select tick — continue multiplexing.
+                continue;
+            }
+
+            $this->drainReaper();
+            $response = $this->dispatchRequest($payload, $server, $connection, $handler);
+            if ($response === null) {
+                return;
+            }
+
+            try {
+                $writeDeadline = hrtime(true) + self::DONOR_FRAME_DEADLINE_NS;
+                $this->protocol->writeFrameUntil(
+                    $connection,
+                    $this->protocol->encodeResponse($response),
+                    $writeDeadline,
+                    fn () => $this->drainReaper(),
+                );
+            } catch (Throwable $e) {
+                fwrite(STDERR, '[rearm-worker] donor write failed: '.$e->getMessage()."\n");
+                $this->drainReaper();
+                break;
+            }
+            $this->drainReaper();
         }
+    }
+
+    /**
+     * @param  resource  $server
+     * @param  resource  $connection
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     * @return array{status: int, headers: array<string, string>, body: string}|null
+     */
+    private function dispatchRequest(string $payload, $server, $connection, callable $handler): ?array
+    {
+        $request = $this->protocol->decodeRequest($payload);
+        $control = $request['control'] ?? null;
+        $shutdown = $control === 'shutdown';
+
+        if ($shutdown && $request['method'] === '' && $request['uri'] === '') {
+            $this->shouldStop = true;
+
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'text/plain'],
+                'body' => 'bye',
+            ];
+        }
+
+        if ($control === 'hello') {
+            $response = $this->handleHelloControl();
+        } elseif ($control === 'fork') {
+            $forked = $this->handleForkControl($request, $server, $connection);
+            if ($forked === null) {
+                exit(0);
+            }
+            $response = $forked;
+        } elseif ($control === 'fork-pin') {
+            $response = $this->handleForkPinControl($request);
+        } elseif ($control === 'fork-abort') {
+            $response = $this->handleForkAbortControl($request);
+        } elseif ($control === 'fork-ack') {
+            $response = $this->handleForkAckControl($request);
+        } elseif ($control === 'fork-status') {
+            $response = $this->handleForkStatusControl($request);
+        } elseif ($control === 'fork-forget') {
+            $response = $this->handleForkForgetControl($request);
+        } else {
+            try {
+                $response = $handler($request);
+            } catch (Throwable $e) {
+                $response = [
+                    'status' => 500,
+                    'headers' => ['content-type' => 'text/plain; charset=UTF-8'],
+                    'body' => 'Internal Server Error',
+                ];
+                fwrite(STDERR, '[rearm-worker] '.$e->getMessage()."\n".$e->getTraceAsString()."\n");
+            }
+        }
+
+        if ($shutdown) {
+            $this->shouldStop = true;
+        }
+
+        return $response;
     }
 
     /**
@@ -760,6 +883,11 @@ final class Worker
             }
         }
 
+        // Identity-lost ledger: refuse new FORK until donor restart reconciles ownership.
+        if ($this->identityLostOps !== [] || $this->identityLostPids !== []) {
+            $this->markDonorDegraded('identity-lost child ledger; refusing new forks');
+        }
+
         // Degraded / closed admission: never create new children (recovery still allowed).
         if (! $this->admitNewForks || $this->donorDegraded || ! $this->sigmaskCapable) {
             $this->rememberForkTombstone($opId, 'never_created', null, true);
@@ -776,6 +904,8 @@ final class Worker
                     'outcome' => 'never_created',
                     'epoch' => $this->donorEpoch,
                     'reaped' => true,
+                    'degraded' => $this->donorDegraded,
+                    'admit_forks' => false,
                 ], JSON_THROW_ON_ERROR),
             ];
         }
@@ -831,6 +961,8 @@ final class Worker
             $this->pendingIdentityPinned = [];
             $this->pendingAlreadyReaped = [];
             $this->committedChildPids = [];
+            $this->identityLostPids = [];
+            $this->identityLostOps = [];
             $this->forkTombstones = [];
             $this->reapNeeded = false;
             $this->reaping = false;
@@ -885,6 +1017,30 @@ final class Worker
             return null;
         }
 
+        // Parent: refuse register if PID collides with active/lost bookkeeping.
+        if (isset($this->pendingPidIndex[$pid])
+            || isset($this->committedChildPids[$pid])
+            || ! empty($this->identityLostPids[$pid])
+        ) {
+            @posix_kill($pid, SIGKILL);
+            @pcntl_waitpid($pid, $status, 0);
+            $this->restoreSigmask($oldMask);
+            $this->rememberForkTombstone($opId, 'never_created', null, true);
+
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => true,
+                    'error' => 'fork pid collided with donor child ledger',
+                    'operation_id' => $opId,
+                    'outcome' => 'never_created',
+                    'epoch' => $this->donorEpoch,
+                    'reaped' => true,
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
         // Parent: register pending + identity pin BEFORE restoring SIGCHLD.
         $this->pendingForks[$opId] = $pid;
         $this->pendingPidIndex[$pid] = $opId;
@@ -932,8 +1088,14 @@ final class Worker
                 'protocol_version' => 1,
                 'identity_pin' => $pinReady,
                 'sigmask' => $this->sigmaskCapable,
-                'admit_forks' => $this->admitNewForks && ! $this->donorDegraded && $pinReady,
-                'degraded' => $this->donorDegraded,
+                'admit_forks' => $this->admitNewForks && ! $this->donorDegraded && $pinReady
+                    && $this->identityLostOps === [] && $this->identityLostPids === [],
+                'degraded' => $this->donorDegraded || $this->identityLostOps !== [] || $this->identityLostPids !== [],
+                'degraded_reason' => $this->donorDegraded
+                    ? 'donor_degraded'
+                    : (($this->identityLostOps !== [] || $this->identityLostPids !== [])
+                        ? 'identity_lost'
+                        : null),
             ], JSON_THROW_ON_ERROR),
         ];
     }
@@ -1130,6 +1292,24 @@ final class Worker
         $reaped = false;
         $outcome = 'unknown';
 
+        if (! empty($this->identityLostOps[$opId]) || (is_int($pid) && ! empty($this->identityLostPids[$pid]))) {
+            return [
+                'status' => 409,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => false,
+                    'operation_id' => $opId,
+                    'outcome' => 'unknown',
+                    'epoch' => $this->donorEpoch,
+                    'aborted' => false,
+                    'pid' => $pid,
+                    'killed' => false,
+                    'reaped' => false,
+                    'error' => 'identity-lost; refusing kill',
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
         if (! is_int($pid) || $pid <= 0) {
             $this->clearPendingOp($opId);
             $this->rememberForkTombstone($opId, 'never_created', null, true);
@@ -1174,6 +1354,7 @@ final class Worker
                             }
                             // no_child / error: identity not ours to signal.
                             $identityLost = true;
+                            $this->markIdentityLost($opId, $pid);
                             fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} wait={$wait}; refusing kill\n");
                             break;
                         }
