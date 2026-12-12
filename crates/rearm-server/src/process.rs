@@ -127,6 +127,7 @@ pub struct ProcessHandle {
 
 impl ProcessHandle {
     /// Open identity for `pid`. Linux requires a live pidfd (fail closed).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn try_open(pid: u32, generation: u64) -> Result<Self, String> {
         if pid == 0 || pid > i32::MAX as u32 {
             return Err(format!("refusing invalid pid {pid}"));
@@ -232,6 +233,8 @@ impl ProcessHandle {
 #[derive(Debug)]
 pub struct ProcessRegistry {
     slots: Vec<Mutex<Option<ProcessHandle>>>,
+    /// Monotonic identity counter (written on register; read via handle.generation).
+    #[allow(dead_code)]
     generations: AtomicU64,
 }
 
@@ -250,6 +253,7 @@ impl ProcessRegistry {
     }
 
     /// Register before connect retry. Refuses overwrite of an occupied slot.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn register(&self, id: usize, pid: u32) -> Result<u64, String> {
         let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         let handle = ProcessHandle::try_open(pid, generation)?;
@@ -364,6 +368,7 @@ impl ProcessRegistry {
 
 /// Parse starttime from a `/proc/<pid>/stat` line (or synthetic test input).
 /// After the final `)`, field 0 is `state` and field 19 is `starttime`.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn parse_starttime_from_stat(stat: &str) -> Option<u64> {
     let after = stat.rsplit(')').next()?;
     let fields: Vec<&str> = after.split_whitespace().collect();
@@ -447,6 +452,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn registry_register_clear_generation() {
         let reg = ProcessRegistry::new(2);
         let pid = std::process::id();
@@ -462,6 +468,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn register_refuses_overwrite() {
         let reg = ProcessRegistry::new(1);
         let pid = std::process::id();
@@ -473,6 +480,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn force_kill_generation_mismatch_is_stale() {
         let reg = ProcessRegistry::new(1);
         let pid = std::process::id();

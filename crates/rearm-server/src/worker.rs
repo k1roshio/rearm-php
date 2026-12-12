@@ -1,6 +1,8 @@
 use crate::process::{KillOutcome, ProcessRegistry, SpawnGate};
 use crate::protocol_io::{read_response, write_frame, write_request};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
+#[cfg(unix)]
+use anyhow::Context;
 use rearm_protocol::RequestFrame;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,6 +94,7 @@ impl Worker {
             .or_else(|| self.child.as_ref().and_then(|c| c.id()))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn publish_process(&mut self) -> Result<()> {
         let Some(pid) = self.pid() else {
             return Err(anyhow!("worker {} has no pid to register", self.id));
@@ -128,9 +131,9 @@ impl Worker {
         {
             let _ = self.id;
             drop(ticket);
-            return Err(anyhow!(
+            Err(anyhow!(
                 "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
-            ));
+            ))
         }
 
         #[cfg(unix)]
@@ -234,6 +237,7 @@ impl Worker {
     }
 
     /// `start_kill` + `Child.wait` without releasing the handle early.
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn kill_child_and_wait(&mut self, limit: Duration) -> Result<()> {
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
@@ -268,9 +272,9 @@ impl Worker {
         #[cfg(not(unix))]
         {
             let _ = pid;
-            return Err(anyhow!(
+            Err(anyhow!(
                 "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
-            ));
+            ))
         }
 
         #[cfg(unix)]
