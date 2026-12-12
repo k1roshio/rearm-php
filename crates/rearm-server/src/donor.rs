@@ -221,8 +221,27 @@ struct PendingFork {
 #[derive(Debug, Clone)]
 struct ForgetEntry {
     operation_id: String,
+    /// Donor epoch that owned the tombstone; discarded after new-epoch restart.
+    epoch: u64,
     attempts: u32,
     next_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecyclePhase {
+    Healthy,
+    Degraded,
+    Recovering,
+    Stopping,
+    Stopped,
+}
+
+struct Lifecycle {
+    phase: LifecyclePhase,
+    /// Bumps on each successful new-epoch install.
+    generation: u64,
+    /// Notifies waiters when Stopping → Stopped (concurrent shutdown join).
+    shutdown_done: Option<Arc<Notify>>,
 }
 
 /// Process-wide donor used by every WorkerPool (short and long).
@@ -241,6 +260,8 @@ pub struct DonorHandle {
     pending: Arc<StdMutex<HashMap<String, PendingFork>>>,
     /// Bounded supervised FORGET queue (idempotent retries).
     forget_q: Arc<StdMutex<VecDeque<ForgetEntry>>>,
+    /// In-flight FORGET claims (count toward capacity; restored on cancel).
+    forget_inflight: Arc<StdMutex<HashMap<String, ForgetEntry>>>,
     /// Pool/slot appliers registered after pools boot (short + long).
     appliers: Arc<StdMutex<Vec<ForkOutcomeApplier>>>,
     /// Wakes supervisor on abandon / shutdown / owner quiesce.
@@ -254,6 +275,8 @@ pub struct DonorHandle {
     /// Circuit breaker for recover attempts.
     recover_failures: Arc<AtomicU32>,
     recover_not_before: Arc<StdMutex<Option<Instant>>>,
+    /// Single-flight Healthy/Degraded/Recovering/Stopping/Stopped.
+    lifecycle: Arc<Mutex<Lifecycle>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -427,6 +450,7 @@ impl DonorHandle {
             donor_epoch: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             forget_q: Arc::new(StdMutex::new(VecDeque::new())),
+            forget_inflight: Arc::new(StdMutex::new(HashMap::new())),
             appliers: Arc::new(StdMutex::new(Vec::new())),
             wake: Arc::new(Notify::new()),
             owners_idle: Arc::new(Notify::new()),
@@ -434,6 +458,11 @@ impl DonorHandle {
             restart_config: Arc::new(config.clone()),
             recover_failures: Arc::new(AtomicU32::new(0)),
             recover_not_before: Arc::new(StdMutex::new(None)),
+            lifecycle: Arc::new(Mutex::new(Lifecycle {
+                phase: LifecyclePhase::Healthy,
+                generation: 1,
+                shutdown_done: None,
+            })),
         };
         if let Err(err) = handle.negotiate_hello().await {
             // Startup transaction: HELLO failure must not leave an orphan donor.
@@ -677,16 +706,32 @@ impl DonorHandle {
     }
 
     fn enqueue_forget(&self, operation_id: String) {
+        let Some(epoch) = self.session_epoch() else {
+            warn!(%operation_id, "forget skipped: no session epoch");
+            return;
+        };
         let mut q = self.forget_q.lock().unwrap_or_else(|e| e.into_inner());
-        if q.iter().any(|e| e.operation_id == operation_id) {
+        let inflight = self
+            .forget_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if q.iter().any(|e| e.operation_id == operation_id) || inflight.contains_key(&operation_id)
+        {
             return;
         }
-        if q.len() >= 256 {
-            warn!(%operation_id, "forget queue full; dropping oldest");
-            let _ = q.pop_front();
+        let cap_used = q.len() + inflight.len();
+        drop(inflight);
+        if cap_used >= 256 {
+            warn!(
+                %operation_id,
+                cap_used,
+                "forget queue at capacity; backpressure (not enqueued)"
+            );
+            return;
         }
         q.push_back(ForgetEntry {
             operation_id,
+            epoch,
             attempts: 0,
             next_at: Instant::now(),
         });
@@ -695,20 +740,58 @@ impl DonorHandle {
     }
 
     fn forget_pending_count(&self) -> usize {
+        let q = self
+            .forget_q
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let inflight = self
+            .forget_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        q + inflight
+    }
+
+    fn forget_next_due(&self) -> Option<Instant> {
         self.forget_q
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
+            .iter()
+            .map(|e| e.next_at)
+            .min()
+    }
+
+    /// Drop forget entries that belonged to a retired epoch.
+    fn retire_forget_epoch(&self, retired: u64) {
+        self.forget_q
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| e.epoch != retired);
+        self.forget_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| e.epoch != retired);
     }
 
     async fn drain_forget_queue(&self) {
+        let session = self.session_epoch();
         let now = Instant::now();
         let due: Vec<ForgetEntry> = {
             let mut q = self.forget_q.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inflight = self
+                .forget_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut due = Vec::new();
             let mut rest = VecDeque::new();
             while let Some(e) = q.pop_front() {
-                if e.next_at <= now && due.len() < 4 {
+                if session.is_some_and(|ep| e.epoch != ep) {
+                    // Stale epoch — retire without RPC into a new donor.
+                    continue;
+                }
+                if e.next_at <= now && due.len() < 4 && !inflight.contains_key(&e.operation_id) {
+                    inflight.insert(e.operation_id.clone(), e.clone());
                     due.push(e);
                 } else {
                     rest.push_back(e);
@@ -718,9 +801,45 @@ impl DonorHandle {
             due
         };
         for mut e in due {
-            match self.control_op("fork-forget", &e.operation_id).await {
-                Ok(_) => {
+            if self.shutting_down.load(Ordering::Relaxed) && self.session_epoch() != Some(e.epoch)
+            {
+                self.forget_inflight
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .remove(&e.operation_id);
+                continue;
+            }
+            let result = self.control_op("fork-forget", &e.operation_id).await;
+            self.forget_inflight
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&e.operation_id);
+            match result {
+                Ok(body) if body.ok || body.tombstone => {
                     info!(op = %e.operation_id, "supervised fork-forget ok");
+                }
+                Ok(body) => {
+                    e.attempts = e.attempts.saturating_add(1);
+                    if e.attempts >= 8 {
+                        warn!(
+                            op = %e.operation_id,
+                            attempts = e.attempts,
+                            ok = body.ok,
+                            "fork-forget semantic NACK exhausted"
+                        );
+                        continue;
+                    }
+                    let backoff_ms = 100u64
+                        .saturating_mul(1u64 << e.attempts.min(4))
+                        .min(5_000);
+                    let jitter = (Uuid::new_v4().as_u128() % 50) as u64;
+                    e.next_at = Instant::now() + Duration::from_millis(backoff_ms + jitter);
+                    warn!(
+                        op = %e.operation_id,
+                        attempt = e.attempts,
+                        "fork-forget semantic retry"
+                    );
+                    self.requeue_forget(e);
                 }
                 Err(err) => {
                     e.attempts = e.attempts.saturating_add(1);
@@ -729,20 +848,42 @@ impl DonorHandle {
                             op = %e.operation_id,
                             %err,
                             attempts = e.attempts,
-                            "fork-forget exhausted; dropping"
+                            "fork-forget exhausted; keeping metric pressure"
                         );
                         continue;
                     }
-                    e.next_at = Instant::now()
-                        + Duration::from_millis(50u64.saturating_mul(1u64 << e.attempts.min(5)));
+                    let backoff_ms = 100u64
+                        .saturating_mul(1u64 << e.attempts.min(4))
+                        .min(5_000);
+                    let jitter = (Uuid::new_v4().as_u128() % 50) as u64;
+                    e.next_at = Instant::now() + Duration::from_millis(backoff_ms + jitter);
                     warn!(op = %e.operation_id, %err, attempt = e.attempts, "fork-forget retry");
-                    self.forget_q
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .push_back(e);
+                    self.requeue_forget(e);
                 }
             }
         }
+    }
+
+    fn requeue_forget(&self, e: ForgetEntry) {
+        let mut q = self.forget_q.lock().unwrap_or_else(|err| err.into_inner());
+        let inflight = self
+            .forget_inflight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if q.iter().any(|x| x.operation_id == e.operation_id)
+            || inflight.contains_key(&e.operation_id)
+        {
+            return;
+        }
+        if q.len() + inflight.len() >= 256 {
+            warn!(
+                op = %e.operation_id,
+                "forget requeue dropped: capacity (circuit pressure)"
+            );
+            return;
+        }
+        drop(inflight);
+        q.push_back(e);
     }
 
     /// Background owner for abandoned ops + supervised forget — never age-Abort of live forks.
@@ -774,76 +915,187 @@ impl DonorHandle {
     }
 
     /// Monitor path: restore warm admission after degraded, via re-HELLO or new donor epoch.
+    /// Single-flight across all pool monitors sharing this handle.
     pub async fn try_recover(&self) -> Result<bool> {
-        if self.shutting_down.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        if self.is_effective() {
-            return Ok(true);
-        }
-        if self.pending_ops() > 0 || self.active_pending_count() > 0 {
-            return Ok(false);
-        }
-        {
-            let gate = self
-                .recover_not_before
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = *gate {
-                if Instant::now() < t {
+        let recover_gen = {
+            let mut life = self.lifecycle.lock().await;
+            match life.phase {
+                LifecyclePhase::Stopping | LifecyclePhase::Stopped | LifecyclePhase::Recovering => {
                     return Ok(false);
                 }
+                LifecyclePhase::Healthy if self.is_effective() => {
+                    return Ok(true);
+                }
+                LifecyclePhase::Healthy | LifecyclePhase::Degraded => {}
             }
-        }
-        let failures = self.recover_failures.load(Ordering::Relaxed);
-        if failures >= 5 {
-            return Ok(false);
+            if self.shutting_down.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            {
+                let gate = self
+                    .recover_not_before
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = *gate {
+                    if Instant::now() < t {
+                        return Ok(false);
+                    }
+                }
+            }
+            let failures = self.recover_failures.load(Ordering::Relaxed);
+            if failures >= 5 {
+                // Half-open: allow one probe after the cooldown gate expires.
+                let mut gate = self
+                    .recover_not_before
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match *gate {
+                    Some(t) if Instant::now() < t => return Ok(false),
+                    Some(_) => {
+                        // Probe window — clear gate for this attempt.
+                        *gate = None;
+                    }
+                    None => {
+                        *gate = Some(Instant::now() + Duration::from_secs(60));
+                        return Ok(false);
+                    }
+                }
+            }
+
+            life.phase = LifecyclePhase::Recovering;
+            life.generation
+        };
+
+        let donor_alive = {
+            let mut donor = self.inner.lock().await;
+            donor.is_alive()
+        };
+        if self.pending_ops() > 0 || self.active_pending_count() > 0 {
+            if donor_alive {
+                self.finish_recover_phase(recover_gen, false).await;
+                return Ok(false);
+            }
+            // Dead epoch cannot Abort — abandon Active so supervisor/slot path can clean.
+            self.abandon_active_for_dead_epoch();
         }
 
         // First: cheap re-HELLO against the existing donor process.
-        match self.negotiate_hello().await {
-            Ok(()) => {
-                self.effective.store(true, Ordering::Relaxed);
-                self.recover_failures.store(0, Ordering::Relaxed);
-                info!(epoch = ?self.session_epoch(), "donor warm admission restored via HELLO");
-                return Ok(true);
-            }
-            Err(err) => {
-                warn!(%err, "donor re-HELLO failed; attempting new-epoch restart");
+        if donor_alive {
+            match self.negotiate_hello().await {
+                Ok(()) => {
+                    if self.shutting_down.load(Ordering::Relaxed)
+                        || !self.still_recovering(recover_gen).await
+                    {
+                        self.finish_recover_phase(recover_gen, false).await;
+                        return Ok(false);
+                    }
+                    self.effective.store(true, Ordering::Relaxed);
+                    self.recover_failures.store(0, Ordering::Relaxed);
+                    self.finish_recover_phase(recover_gen, true).await;
+                    info!(epoch = ?self.session_epoch(), "donor warm admission restored via HELLO");
+                    return Ok(true);
+                }
+                Err(err) => {
+                    warn!(%err, "donor re-HELLO failed; attempting new-epoch restart");
+                }
             }
         }
 
-        match self.restart_donor_process().await {
+        if self.shutting_down.load(Ordering::Relaxed) || !self.still_recovering(recover_gen).await
+        {
+            self.finish_recover_phase(recover_gen, false).await;
+            return Ok(false);
+        }
+
+        match self.restart_donor_process(recover_gen).await {
             Ok(()) => {
                 self.recover_failures.store(0, Ordering::Relaxed);
                 *self
                     .recover_not_before
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = None;
+                self.finish_recover_phase(recover_gen, true).await;
                 Ok(true)
             }
             Err(err) => {
                 let n = self.recover_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                let backoff = Duration::from_secs(2u64.saturating_mul(1u64 << n.min(4)));
+                let backoff = Duration::from_secs(2u64.saturating_mul(1u64 << n.min(5)).min(60));
                 *self
                     .recover_not_before
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + backoff);
+                self.finish_recover_phase(recover_gen, false).await;
                 Err(err).context("donor new-epoch restart failed")
             }
         }
     }
 
-    async fn restart_donor_process(&self) -> Result<()> {
+    async fn still_recovering(&self, gen: u64) -> bool {
+        let life = self.lifecycle.lock().await;
+        life.phase == LifecyclePhase::Recovering && life.generation == gen
+    }
+
+    async fn finish_recover_phase(&self, gen: u64, success: bool) {
+        let mut life = self.lifecycle.lock().await;
+        if life.phase != LifecyclePhase::Recovering || life.generation != gen {
+            return;
+        }
         if self.shutting_down.load(Ordering::Relaxed) {
+            // Shutdown owns the next transition.
+            return;
+        }
+        if success {
+            life.generation = life.generation.saturating_add(1);
+            life.phase = LifecyclePhase::Healthy;
+        } else {
+            life.phase = LifecyclePhase::Degraded;
+        }
+    }
+
+    fn abandon_active_for_dead_epoch(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 0usize;
+        for p in pending.values_mut() {
+            if p.phase == OpPhase::Active {
+                p.phase = OpPhase::Abandoned;
+                n += 1;
+            }
+        }
+        drop(pending);
+        if n > 0 {
+            warn!(count = n, "abandoned Active ops after dead donor epoch");
+            self.wake.notify_waiters();
+        }
+    }
+
+    async fn restart_donor_process(&self, recover_gen: u64) -> Result<()> {
+        if self.shutting_down.load(Ordering::Relaxed) || !self.still_recovering(recover_gen).await {
             return Err(anyhow!("donor shutting down"));
         }
+        let retired_epoch = self.donor_epoch.load(Ordering::SeqCst);
         {
             let mut donor = self.inner.lock().await;
-            let _ = donor.shutdown().await;
-            if let Err(err) = donor.force_kill_and_reap().await {
-                warn!(%err, "donor restart: force kill incomplete");
+            if let Err(err) = donor.shutdown().await {
+                warn!(%err, "donor restart: graceful shutdown incomplete; force killing");
             }
+            if let Err(err) = donor.force_kill_and_reap().await {
+                self.effective.store(false, Ordering::Relaxed);
+                return Err(err).context(
+                    "donor restart blocked: old epoch kill/reap incomplete (dirty, no replacement)",
+                );
+            }
+            if donor.is_alive() || donor.is_quarantined() {
+                self.effective.store(false, Ordering::Relaxed);
+                return Err(anyhow!(
+                    "donor restart blocked: old process still alive or quarantined"
+                ));
+            }
+        }
+        if self.shutting_down.load(Ordering::Relaxed) || !self.still_recovering(recover_gen).await {
+            return Err(anyhow!("donor shutting down after old epoch retirement"));
+        }
+        if retired_epoch != 0 {
+            self.retire_forget_epoch(retired_epoch);
         }
         self.donor_epoch.store(0, Ordering::SeqCst);
         self.effective.store(false, Ordering::Relaxed);
@@ -861,23 +1113,39 @@ impl DonorHandle {
             processes,
             spawn_gate,
         );
-        // Unique sock path so the replacement does not clash with a lingering UDS.
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        worker.sock_path = config.sock_dir.join(format!("donor-r{stamp}.sock"));
-        worker
-            .start()
-            .await
-            .context("start replacement PHP donor")?;
+        // UUID sock path — never reuse wall-clock millis (collision under rapid restart).
+        let id = Uuid::new_v4();
+        worker.sock_path = config.sock_dir.join(format!("donor-{id}.sock"));
+        if let Err(err) = worker.start().await {
+            // Rollback: do not install a failed handle over a cleared slot.
+            let _ = worker.force_kill_and_reap().await;
+            return Err(err).context("start replacement PHP donor");
+        }
+        if self.shutting_down.load(Ordering::Relaxed) || !self.still_recovering(recover_gen).await {
+            let _ = worker.shutdown().await;
+            let _ = worker.force_kill_and_reap().await;
+            return Err(anyhow!("donor restart cancelled before install"));
+        }
         {
             let mut slot = self.inner.lock().await;
+            // Replace only after proven death of previous process (above).
             *slot = worker;
         }
-        self.negotiate_hello()
-            .await
-            .context("HELLO after donor restart")?;
+        if let Err(err) = self.negotiate_hello().await {
+            // HELLO failed: tear down replacement; leave degraded empty-capable state.
+            {
+                let mut slot = self.inner.lock().await;
+                let _ = slot.shutdown().await;
+                let _ = slot.force_kill_and_reap().await;
+            }
+            self.donor_epoch.store(0, Ordering::SeqCst);
+            self.effective.store(false, Ordering::Relaxed);
+            return Err(err).context("HELLO after donor restart");
+        }
+        if self.shutting_down.load(Ordering::Relaxed) || !self.still_recovering(recover_gen).await {
+            self.effective.store(false, Ordering::Relaxed);
+            return Err(anyhow!("donor restart cancelled after HELLO"));
+        }
         self.effective.store(true, Ordering::Relaxed);
         info!(
             epoch = ?self.session_epoch(),
@@ -1872,20 +2140,68 @@ impl DonorHandle {
     }
 
     pub async fn shutdown(&self) -> Result<(), anyhow::Error> {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        self.shutdown_with_deadline(Instant::now() + Duration::from_secs(15))
+            .await
+    }
+
+    /// Absolute-deadline shutdown; concurrent callers join the same completion.
+    pub async fn shutdown_with_deadline(&self, deadline: Instant) -> Result<(), anyhow::Error> {
+        let (join_existing, done) = {
+            let mut life = self.lifecycle.lock().await;
+            match life.phase {
+                LifecyclePhase::Stopped => return Ok(()),
+                LifecyclePhase::Stopping => {
+                    let done = life
+                        .shutdown_done
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(Notify::new()));
+                    life.shutdown_done = Some(Arc::clone(&done));
+                    (true, done)
+                }
+                LifecyclePhase::Healthy
+                | LifecyclePhase::Degraded
+                | LifecyclePhase::Recovering => {
+                    let done = Arc::new(Notify::new());
+                    life.phase = LifecyclePhase::Stopping;
+                    life.shutdown_done = Some(Arc::clone(&done));
+                    (false, done)
+                }
+            }
+        };
+        if join_existing {
+            loop {
+                {
+                    let life = self.lifecycle.lock().await;
+                    if life.phase == LifecyclePhase::Stopped {
+                        return if self.pending_ops() == 0 {
+                            Ok(())
+                        } else {
+                            Err(anyhow!("donor shutdown joined unclean/incomplete"))
+                        };
+                    }
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(anyhow!("donor shutdown join timed out"));
+                }
+                let _ = timeout(left, done.notified()).await;
+            }
+        }
+
         // Close warm admission; signal live fork_into to cooperatively stop.
+        // Ownership of lifecycle: recover must observe shutting_down / Stopping.
         self.effective.store(false, Ordering::Relaxed);
         self.shutting_down.store(true, Ordering::Relaxed);
         self.wake.notify_waiters();
         self.owners_idle.notify_waiters();
 
-        // Quiesce Active owners (RAII Drop / cancel checks) before any Abort.
         let mut dirty = false;
+        // Quiesce Active owners before any Abort / control RPC.
         if !self.wait_owners_quiesced(deadline).await {
             dirty = true;
             warn!(
                 active = self.active_pending_count(),
-                "donor shutdown: Active owners did not quiesce before deadline"
+                "donor shutdown: Active owners did not quiesce before deadline; skipping control-plane drain"
             );
         }
 
@@ -1918,19 +2234,35 @@ impl DonorHandle {
             }
         }
 
-        // Inline drain remaining Abandoned + forget only after supervisor is stopped.
-        while Instant::now() < deadline {
-            self.drain_forget_queue().await;
-            let Some((op, snap)) = self.claim_abandoned() else {
-                if self.forget_pending_count() == 0 {
-                    break;
+        // Only run Abort/FORGET drain if owners quiesced — otherwise dirty force-kill.
+        if !dirty {
+            while Instant::now() < deadline {
+                self.drain_forget_queue().await;
+                let Some((op, snap)) = self.claim_abandoned() else {
+                    if self.forget_pending_count() == 0 {
+                        break;
+                    }
+                    // Wait for next due forget instead of busy-spin.
+                    if let Some(next) = self.forget_next_due() {
+                        let wait = next.saturating_duration_since(Instant::now());
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        tokio::time::sleep(wait.min(left).min(Duration::from_millis(50))).await;
+                    } else {
+                        break;
+                    }
+                    continue;
+                };
+                let left = deadline.saturating_duration_since(Instant::now());
+                match timeout(left.max(Duration::from_millis(1)), self.reconcile_one(&op, &snap))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => dirty = true,
+                    Err(_) => {
+                        dirty = true;
+                        break;
+                    }
                 }
-                continue;
-            };
-            if !self.reconcile_one(&op, &snap).await {
-                dirty = true;
-                // Continue other due ops within deadline (no HOL block on one Retry).
-                continue;
             }
         }
         if self.active_pending_count() > 0
@@ -1948,11 +2280,36 @@ impl DonorHandle {
             );
         }
 
-        let mut donor = self.inner.lock().await;
-        if let Err(err) = donor.shutdown().await {
-            warn!(%err, "donor worker shutdown incomplete");
-            dirty = true;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let shutdown_res = timeout(left.max(Duration::from_millis(1)), async {
+            let mut donor = self.inner.lock().await;
+            donor.shutdown().await
+        })
+        .await;
+        match shutdown_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(%err, "donor worker shutdown incomplete");
+                dirty = true;
+            }
+            Err(_) => {
+                warn!("donor worker shutdown timed out");
+                dirty = true;
+                let mut donor = self.inner.lock().await;
+                if let Err(err) = donor.force_kill_and_reap().await {
+                    warn!(%err, "donor force kill after shutdown timeout failed");
+                }
+            }
         }
+
+        {
+            let mut life = self.lifecycle.lock().await;
+            life.phase = LifecyclePhase::Stopped;
+            if let Some(n) = life.shutdown_done.take() {
+                n.notify_waiters();
+            }
+        }
+
         if dirty || self.pending_ops() > 0 {
             return Err(anyhow!(
                 "donor shutdown incomplete (pending_ops={})",

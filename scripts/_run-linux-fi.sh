@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /mnt/d/divine-php
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT}"
 chmod +x scripts/integration-smoke.sh scripts/fork-stress.sh scripts/fork-fault-soak.sh
 echo "==> PHP pcntl"
 php -r 'echo "pcntl_fork=". (function_exists("pcntl_fork") ? "yes" : "no") . PHP_EOL;'

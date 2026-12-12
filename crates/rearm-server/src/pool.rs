@@ -1993,16 +1993,11 @@ impl PoolSet {
             report.merge(long.shutdown_with_deadline(deadline).await);
         }
         if let Some(donor) = &self.donor {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match timeout(left.max(Duration::from_millis(1)), donor.shutdown()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
+            match donor.shutdown_with_deadline(deadline).await {
+                Ok(()) => {}
+                Err(err) => {
                     warn!(%err, "donor shutdown incomplete");
                     report.failed.push(usize::MAX);
-                    report.unreaped.push(usize::MAX);
-                }
-                Err(_) => {
-                    warn!("donor shutdown timed out");
                     report.unreaped.push(usize::MAX);
                 }
             }

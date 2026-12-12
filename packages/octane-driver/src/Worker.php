@@ -426,6 +426,51 @@ final class Worker
         return 'error';
     }
 
+    /**
+     * Under blocked SIGCHLD: clear dead ledger rows before fork so a recycled PID
+     * cannot be mis-attributed after the new child exists.
+     */
+    private function reconcilePidLedgerBeforeFork(): void
+    {
+        $pids = [];
+        foreach ($this->pendingPidIndex as $pid => $_op) {
+            $pids[(int) $pid] = true;
+        }
+        foreach ($this->committedChildPids as $pid => $_v) {
+            $pids[(int) $pid] = true;
+        }
+        foreach (array_keys($pids) as $pid) {
+            if ($pid <= 0) {
+                continue;
+            }
+            $opId = $this->pendingPidIndex[$pid] ?? null;
+            $wait = $this->tryWaitPid($pid);
+            if ($wait === 'alive') {
+                continue;
+            }
+            if ($wait === 'reaped') {
+                if (is_string($opId)) {
+                    $this->markPendingReaped($opId, $pid);
+                }
+                unset($this->committedChildPids[$pid]);
+
+                continue;
+            }
+            if ($wait === 'interrupted') {
+                // Do not invent terminal proof; leave row for a later reconcile.
+                continue;
+            }
+            // no_child / error: fail closed — identity-lost, no reaped claim.
+            if (is_string($opId)) {
+                $this->markIdentityLost($opId, $pid);
+            }
+            unset($this->committedChildPids[$pid]);
+            if (($this->pendingPidIndex[$pid] ?? null) === $opId) {
+                unset($this->pendingPidIndex[$pid]);
+            }
+        }
+    }
+
     private function hasKnownChildren(): bool
     {
         foreach ($this->pendingForks as $opId => $pid) {
@@ -1006,6 +1051,10 @@ final class Worker
         $donorSockPath = $this->socketPath;
         $inheritedFds = $this->unixSocketFdsForPath($donorSockPath);
 
+        // Under SIGCHLD block: reap/clear stale ledger BEFORE fork so a recycled PID
+        // cannot be waitpid'd as "proof" for a prior op after the new child exists.
+        $this->reconcilePidLedgerBeforeFork();
+
         $pid = pcntl_fork();
         if ($pid === -1) {
             $this->restoreSigmask($oldMask);
@@ -1092,52 +1141,43 @@ final class Worker
             return null;
         }
 
-        // Resolve stale ledger before treating as hard collision (PID reuse after unreaped bookkeeping).
+        // After fork the returned PID is the NEW child. Never waitpid+attribute that
+        // result to a stale ledger op (would invent terminal proof for the wrong op).
         if (isset($this->pendingPidIndex[$pid]) || isset($this->committedChildPids[$pid])) {
+            $staleOp = $this->pendingPidIndex[$pid] ?? null;
+            $this->markDonorDegraded('fork pid still in ledger after pre-fork reconcile');
+            if (is_string($staleOp)) {
+                // Fail closed: identity-lost without claiming reaped.
+                $this->markIdentityLost($staleOp, $pid);
+            }
+            unset($this->committedChildPids[$pid]);
+            // Kill+reap ONLY as the current operation's child — do not touch otherOp proof.
+            if (function_exists('posix_kill')) {
+                @posix_kill($pid, SIGKILL);
+            }
             $wait = $this->tryWaitPid($pid);
-            if ($wait === 'alive') {
-                // True ambiguity — never signal; degrade and keep new child as identity-lost.
-                $this->markDonorDegraded('fork pid collided with live ledger entry');
-                $this->pendingForks[$opId] = $pid;
-                $this->pendingIdentityPinned[$opId] = true;
-                $this->markIdentityLost($opId, $pid);
-                if (! $this->restoreSigmask($oldMask)) {
-                    $this->markDonorDegraded('mask restore failed after collision fork');
-                }
-                fwrite(STDERR, "[rearm-worker] donor fork live-collision op={$opId} pid={$pid}\n");
+            $reapedNew = ($wait === 'reaped' || $wait === 'no_child');
+            if (! $this->restoreSigmask($oldMask)) {
+                $this->markDonorDegraded('mask restore failed after ledger-collision fork');
+            }
+            fwrite(STDERR, "[rearm-worker] donor fork ledger-invariant op={$opId} pid={$pid} wait={$wait}\n");
 
-                return [
-                    'status' => 200,
-                    'headers' => ['content-type' => 'application/json'],
-                    'body' => json_encode([
-                        'ok' => false,
-                        'error' => 'fork pid collided with live donor child ledger',
-                        'operation_id' => $opId,
-                        'outcome' => 'unknown',
-                        'epoch' => $this->donorEpoch,
-                        'pid' => $pid,
-                        'reaped' => false,
-                        'degraded' => true,
-                        'admit_forks' => false,
-                    ], JSON_THROW_ON_ERROR),
-                ];
-            }
-            if ($wait === 'reaped') {
-                $otherOp = $this->pendingPidIndex[$pid] ?? null;
-                if (is_string($otherOp)) {
-                    $this->markPendingReaped($otherOp, $pid);
-                }
-                unset($this->committedChildPids[$pid]);
-            } elseif ($wait === 'no_child' || $wait === 'error' || $wait === 'interrupted') {
-                $otherOp = $this->pendingPidIndex[$pid] ?? null;
-                if (is_string($otherOp)) {
-                    $this->markIdentityLost($otherOp, $pid);
-                }
-                unset($this->committedChildPids[$pid], $this->identityLostPids[$pid]);
-                if (($this->pendingPidIndex[$pid] ?? null) === $otherOp) {
-                    unset($this->pendingPidIndex[$pid]);
-                }
-            }
+            return [
+                'status' => 200,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode([
+                    'ok' => false,
+                    'error' => 'fork pid collided with donor child ledger after pre-fork reconcile',
+                    'operation_id' => $opId,
+                    'outcome' => $reapedNew ? 'never_created' : 'unknown',
+                    'epoch' => $this->donorEpoch,
+                    'pid' => $pid,
+                    'reaped' => $reapedNew,
+                    'degraded' => true,
+                    'admit_forks' => false,
+                    'identity_pinned' => false,
+                ], JSON_THROW_ON_ERROR),
+            ];
         }
         // Recycled PID after prior identity-lost: clear lost mark and adopt as new child.
         if (! empty($this->identityLostPids[$pid])

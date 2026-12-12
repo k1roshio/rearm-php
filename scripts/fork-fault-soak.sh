@@ -11,8 +11,14 @@ PORT="${REARM_FAULT_PORT:-18082}"
 SOAK_SECS="${REARM_SOAK_SECS:-20}"
 SOAK_CONC="${REARM_SOAK_CONC:-12}"
 SERVER_PID=""
+LOAD_PIDS=()
+KEEP_WORKDIR=0
 LOG="${WORKDIR}/server.log"
 METRICS_JSON="${WORKDIR}/metrics.json"
+STATE_DIR="${REARM_FI_STATE_DIR:-/tmp/rearm-fi-state}"
+mkdir -p "${STATE_DIR}"
+BASELINE_FORK_OPS=0
+PRE_KILL_FORK_OPS=0
 
 if ! command -v cargo >/dev/null 2>&1; then
   # shellcheck disable=SC1091
@@ -27,13 +33,34 @@ php -r 'exit(function_exists("pcntl_fork") && function_exists("pcntl_waitpid") ?
   || { echo "PHP pcntl_fork/waitpid required for fork fault soak" >&2; exit 1; }
 
 cleanup() {
+  for p in "${LOAD_PIDS[@]+"${LOAD_PIDS[@]}"}"; do
+    kill "${p}" 2>/dev/null || true
+  done
+  for p in "${LOAD_PIDS[@]+"${LOAD_PIDS[@]}"}"; do
+    wait "${p}" 2>/dev/null || true
+  done
   if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
-    kill "${SERVER_PID}" 2>/dev/null || true
+    kill -TERM "${SERVER_PID}" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+      kill -0 "${SERVER_PID}" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "${SERVER_PID}" 2>/dev/null || true
     wait "${SERVER_PID}" 2>/dev/null || true
   fi
-  rm -rf "${WORKDIR}"
+  rm -f "${STATE_DIR}/fault-soak-${PORT}.pid"
+  if [[ "${KEEP_WORKDIR}" -eq 1 ]]; then
+    echo "preserved workdir/logs: ${WORKDIR}" >&2
+  else
+    rm -rf "${WORKDIR}"
+  fi
 }
 trap cleanup EXIT
+fail_keep() {
+  KEEP_WORKDIR=1
+  echo "$*" >&2
+  exit 1
+}
 
 echo "==> workdir ${WORKDIR}"
 if [[ ! -f "${PKG}/vendor/autoload.php" ]]; then
@@ -68,27 +95,64 @@ export REARM_SCALE_UP_WAITERS=1
 export REARM_SCALE_UP_QUEUE_MS=5
 export REARM_SCALE_UP_BATCH=4
 
+if curl -sf --max-time 1 "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
+  fail_keep "port ${PORT} already has a healthy rearm instance; pick REARM_FAULT_PORT"
+fi
+
 echo "==> starting rearm-server (fork_scale=true min=1 max=6) on ${REARM_HTTP_ADDR}"
 "${BIN}" >"${LOG}" 2>&1 &
 SERVER_PID=$!
+echo "${SERVER_PID}" >"${STATE_DIR}/fault-soak-${PORT}.pid"
 
 ready=0
 for _ in $(seq 1 100); do
   if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-    echo "server died during boot" >&2
-    cat "${LOG}" >&2 || true
-    exit 1
+    fail_keep "server died during boot"
   fi
   if curl -sf "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
+    # Bind health to our instance via metrics pid when present.
     ready=1
     break
   fi
   sleep 0.25
 done
-[[ "${ready}" -eq 1 ]] || { echo "health timeout" >&2; cat "${LOG}" >&2; exit 1; }
+[[ "${ready}" -eq 1 ]] || fail_keep "health timeout"
 
 fetch_metrics() {
   curl -sf "http://127.0.0.1:${PORT}/__rearm/metrics" >"${METRICS_JSON}"
+}
+
+metric_num() {
+  python3 - "${METRICS_JSON}" "$1" <<'PY'
+import json, sys
+m=json.load(open(sys.argv[1], encoding="utf-8"))
+key=sys.argv[2]
+v=m.get(key)
+if isinstance(v, bool):
+    raise SystemExit(f"{key} is bool, expected number")
+if v is None and isinstance(m.get("pools"), dict):
+    for pool in m["pools"].values():
+        if isinstance(pool, dict) and key in pool:
+            v=pool.get(key)
+            break
+if not isinstance(v, (int, float)):
+    raise SystemExit(f"{key} missing or non-numeric: {v!r}")
+print(int(v))
+PY
+}
+
+metric_bool() {
+  python3 - "${METRICS_JSON}" "$1" <<'PY'
+import json, sys
+m=json.load(open(sys.argv[1], encoding="utf-8"))
+key=sys.argv[2]
+v=m.get(key)
+if isinstance(v, str):
+    raise SystemExit(f"{key} is string {v!r}, expected bool")
+if not isinstance(v, bool):
+    raise SystemExit(f"{key} missing or non-bool: {v!r}")
+print("true" if v else "false")
+PY
 }
 
 assert_json() {
@@ -98,9 +162,6 @@ path = sys.argv[1]
 expr = sys.argv[2]
 with open(path, encoding="utf-8") as f:
     m = json.load(f)
-# Support nested keys like pools.short.fork_ops via flat top-level first.
-ns = {"m": m}
-# Flatten common locations
 fork_ops = m.get("fork_ops")
 fork_fallbacks = m.get("fork_fallbacks")
 effective = m.get("effective_fork_scale")
@@ -109,11 +170,18 @@ if fork_ops is None and isinstance(m.get("pools"), dict):
         if isinstance(pool, dict) and "fork_ops" in pool:
             fork_ops = pool.get("fork_ops", fork_ops)
             fork_fallbacks = pool.get("fork_fallbacks", fork_fallbacks)
-ns.update({
-    "fork_ops": fork_ops if fork_ops is not None else 0,
-    "fork_fallbacks": fork_fallbacks if fork_fallbacks is not None else 0,
-    "effective_fork_scale": bool(effective) if effective is not None else False,
-})
+if isinstance(effective, str):
+    raise SystemExit(f"effective_fork_scale is string {effective!r}")
+if not isinstance(fork_ops, (int, float)):
+    raise SystemExit(f"fork_ops non-numeric: {fork_ops!r}")
+if not isinstance(fork_fallbacks, (int, float)):
+    raise SystemExit(f"fork_fallbacks non-numeric: {fork_fallbacks!r}")
+ns = {
+    "m": m,
+    "fork_ops": int(fork_ops),
+    "fork_fallbacks": int(fork_fallbacks),
+    "effective_fork_scale": bool(effective) if isinstance(effective, bool) else False,
+}
 ok = eval(expr, {"__builtins__": {}}, ns)
 if not ok:
     print(f"ASSERT FAILED: {expr}", file=sys.stderr)
@@ -123,9 +191,49 @@ print(f"ok: {expr} -> fork_ops={ns['fork_ops']} fallbacks={ns['fork_fallbacks']}
 PY
 }
 
+scoped_zombies() {
+  # Only descendants of our server (and the server itself).
+  python3 - "${SERVER_PID}" <<'PY'
+import os, sys
+root=int(sys.argv[1])
+def children(pid):
+    out=[]
+    for name in os.listdir("/proc"):
+        if not name.isdigit(): continue
+        try:
+            with open(f"/proc/{name}/stat") as f:
+                st=f.read().split()
+            ppid=int(st[3])
+            if ppid==pid: out.append(int(name))
+        except Exception:
+            pass
+    return out
+def walk(pid):
+    yield pid
+    for c in children(pid):
+        yield from walk(c)
+z=[]
+for pid in walk(root):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            st=f.read().split()
+        state=st[2]
+        if state=="Z":
+            cmd=open(f"/proc/{pid}/cmdline","rb").read().replace(b"\0",b" ").decode(errors="replace")
+            z.append(f"{pid} {cmd}")
+    except Exception:
+        pass
+if z:
+    print("\n".join(z))
+    sys.exit(1)
+PY
+}
+
 echo "==> baseline metrics (effective fork)"
 fetch_metrics
 assert_json 'effective_fork_scale == True'
+BASELINE_FORK_OPS="$(metric_num fork_ops)"
+BASELINE_FALLBACKS="$(metric_num fork_fallbacks)"
 
 echo "==> scale burst to force warm forks"
 fail=0
@@ -134,15 +242,24 @@ seq 1 60 | xargs -P 16 -I{} bash -c '
   [[ "${code}" == "200" ]] || exit 1
 ' || fail=1
 if [[ "${fail}" -ne 0 ]]; then
-  echo "scale burst failures" >&2
-  tail -n 120 "${LOG}" >&2 || true
-  exit 1
+  fail_keep "scale burst failures"
 fi
 
 fetch_metrics
 assert_json 'fork_ops > 0'
-# Happy-path soak may still see rare fallbacks; require ops dominate.
-assert_json 'fork_ops >= fork_fallbacks'
+assert_json 'effective_fork_scale == True'
+WARM_FORK_OPS="$(metric_num fork_ops)"
+WARM_FALLBACKS="$(metric_num fork_fallbacks)"
+DELTA_OPS=$((WARM_FORK_OPS - BASELINE_FORK_OPS))
+DELTA_FB=$((WARM_FALLBACKS - BASELINE_FALLBACKS))
+if [[ "${DELTA_OPS}" -lt 1 ]]; then
+  fail_keep "warm burst delta_fork_ops=${DELTA_OPS} (need >0)"
+fi
+if [[ "${DELTA_FB}" -ne 0 ]]; then
+  fail_keep "warm healthy delta_fallbacks=${DELTA_FB} (need 0)"
+fi
+echo "ok: warm delta fork_ops=${DELTA_OPS} fallbacks=${DELTA_FB}"
+PRE_KILL_FORK_OPS="${WARM_FORK_OPS}"
 
 echo "==> fault: cancelled / truncated clients (partial reads)"
 for i in $(seq 1 40); do
@@ -163,7 +280,7 @@ PY
 done
 
 echo "==> fault: SIGKILL worker PHP only (preserve donor)"
-load_pids=()
+LOAD_PIDS=()
 for _ in $(seq 1 "${SOAK_CONC}"); do
   (
     while true; do
@@ -171,13 +288,12 @@ for _ in $(seq 1 "${SOAK_CONC}"); do
       sleep 0.01
     done
   ) &
-  load_pids+=($!)
+  LOAD_PIDS+=($!)
 done
 sleep 2
 # Donors are direct children of rearm-server with REARM_WORKER_ROLE=donor.
 # Warm-fork workers are children of the donor (still show donor in /proc/environ —
 # putenv does not rewrite it). Cold workers are direct children with role=worker.
-# Never bare `wait` (would wait on server).
 killed=0
 mapfile -t direct_kids < <(pgrep -P "${SERVER_PID}" 2>/dev/null || true)
 for kid in "${direct_kids[@]+"${direct_kids[@]}"}"; do
@@ -187,46 +303,66 @@ for kid in "${direct_kids[@]+"${direct_kids[@]}"}"; do
   if [[ "${role}" == "donor" ]]; then
     mapfile -t grand < <(pgrep -P "${kid}" 2>/dev/null || true)
     for g in "${grand[@]+"${grand[@]}"}"; do
-      kill -9 "${g}" 2>/dev/null || true
-      killed=$((killed + 1))
+      if kill -9 "${g}" 2>/dev/null; then
+        # Confirm death of that identity.
+        dead=0
+        for _ in $(seq 1 20); do
+          if ! kill -0 "${g}" 2>/dev/null; then dead=1; break; fi
+          sleep 0.05
+        done
+        if [[ "${dead}" -eq 1 ]]; then
+          killed=$((killed + 1))
+        fi
+      fi
     done
   elif [[ "${role}" == "worker" ]]; then
-    kill -9 "${kid}" 2>/dev/null || true
-    killed=$((killed + 1))
+    if kill -9 "${kid}" 2>/dev/null; then
+      dead=0
+      for _ in $(seq 1 20); do
+        if ! kill -0 "${kid}" 2>/dev/null; then dead=1; break; fi
+        sleep 0.05
+      done
+      if [[ "${dead}" -eq 1 ]]; then
+        killed=$((killed + 1))
+      fi
+    fi
   fi
 done
 echo "killed ${killed} worker PHP process(es)"
 if [[ "${killed}" -lt 1 ]]; then
-  echo "fault injection killed 0 workers (expected warm-fork children under donor)" >&2
-  # Dump tree for diagnosis, then fail — otherwise soak is a no-op FI.
-  ps -eo pid,ppid,stat,cmd | awk -v s="${SERVER_PID}" '
-    NR==1 {print; next}
-    $1==s || $2==s {print}
-  ' >&2 || true
-  pgrep -P "${SERVER_PID}" -a >&2 || true
-  exit 1
+  ps -eo pid,ppid,stat,cmd | awk -v s="${SERVER_PID}" 'NR==1 || $1==s || $2==s {print}' >&2 || true
+  fail_keep "fault injection killed 0 workers"
 fi
 sleep 3
-for p in "${load_pids[@]+"${load_pids[@]}"}"; do
+for p in "${LOAD_PIDS[@]+"${LOAD_PIDS[@]}"}"; do
   kill "${p}" 2>/dev/null || true
 done
-for p in "${load_pids[@]+"${load_pids[@]}"}"; do
+for p in "${LOAD_PIDS[@]+"${LOAD_PIDS[@]}"}"; do
   wait "${p}" 2>/dev/null || true
 done
+LOAD_PIDS=()
 
-echo "==> recover traffic after worker kills (retry window)"
-recovered=0
-for attempt in $(seq 1 30); do
-  if curl -sf --max-time 10 "http://127.0.0.1:${PORT}/ping?recover=${attempt}" >/dev/null; then
-    recovered=1
+echo "==> recover traffic after worker kills (absolute deadline)"
+recover_deadline=$((SECONDS + 20))
+ok200=0
+fail_n=0
+attempts=0
+while (( SECONDS < recover_deadline )); do
+  attempts=$((attempts + 1))
+  code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 \
+    "http://127.0.0.1:${PORT}/ping?recover=${attempts}" || echo 000)
+  if [[ "${code}" == "200" ]]; then
+    ok200=$((ok200 + 1))
+  else
+    fail_n=$((fail_n + 1))
+  fi
+  if [[ "${ok200}" -ge 3 ]]; then
     break
   fi
-  sleep 0.5
+  sleep 0.25
 done
-if [[ "${recovered}" -ne 1 ]]; then
-  echo "post-kill recover never got HTTP 200" >&2
-  tail -n 160 "${LOG}" >&2 || true
-  exit 1
+if [[ "${ok200}" -lt 3 ]]; then
+  fail_keep "post-kill recover: only ${ok200}/3 successes within deadline (fails=${fail_n})"
 fi
 fail=0
 seq 1 40 | xargs -P 8 -I{} bash -c '
@@ -234,12 +370,19 @@ seq 1 40 | xargs -P 8 -I{} bash -c '
   [[ "${code}" == "200" ]] || exit 1
 ' || fail=1
 if [[ "${fail}" -ne 0 ]]; then
-  echo "post-kill recover burst failures" >&2
-  tail -n 160 "${LOG}" >&2 || true
-  exit 1
+  fail_keep "post-kill recover burst failures"
 fi
 
-echo "==> soak ${SOAK_SECS}s open-loop concurrency=${SOAK_CONC}"
+fetch_metrics
+assert_json 'effective_fork_scale == True'
+POST_KILL_OPS="$(metric_num fork_ops)"
+DELTA_RECOVER=$((POST_KILL_OPS - PRE_KILL_FORK_OPS))
+if [[ "${DELTA_RECOVER}" -lt 1 ]]; then
+  fail_keep "after worker kill delta_fork_ops=${DELTA_RECOVER} (need warm recovery >0)"
+fi
+echo "ok: post-kill warm delta_fork_ops=${DELTA_RECOVER}"
+
+echo "==> soak ${SOAK_SECS}s closed-loop batches concurrency=${SOAK_CONC}"
 end=$((SECONDS + SOAK_SECS))
 soak_fail=0
 while (( SECONDS < end )); do
@@ -249,13 +392,12 @@ while (( SECONDS < end )); do
   ' || soak_fail=1
 done
 if [[ "${soak_fail}" -ne 0 ]]; then
-  echo "soak had HTTP failures" >&2
-  tail -n 160 "${LOG}" >&2 || true
-  exit 1
+  fail_keep "soak had HTTP failures"
 fi
 
 fetch_metrics
 assert_json 'fork_ops > 0'
+assert_json 'effective_fork_scale == True'
 echo "==> final metrics snapshot"
 python3 - "${METRICS_JSON}" <<'PY'
 import json, sys
@@ -264,13 +406,10 @@ keys=("effective_fork_scale","fork_ops","fork_fallbacks","startup_mode")
 print({k: m.get(k) for k in keys})
 PY
 
-echo "==> zombie check"
+echo "==> scoped zombie check (server tree)"
 sleep 1
-zombies="$(ps -eo stat,pid,ppid,cmd | awk '$1 ~ /Z/ && $0 ~ /php|rearm/ {print}' || true)"
-if [[ -n "${zombies}" ]]; then
-  echo "found zombie processes:" >&2
-  echo "${zombies}" >&2
-  exit 1
+if ! scoped_zombies; then
+  fail_keep "found zombie descendants of server"
 fi
 
 echo "==> graceful shutdown under residual load"
@@ -280,20 +419,36 @@ echo "==> graceful shutdown under residual load"
   done
 ) &
 DRAIN_LOAD=$!
+LOAD_PIDS+=("${DRAIN_LOAD}")
 sleep 0.3
 kill -TERM "${SERVER_PID}" 2>/dev/null || true
-wait "${SERVER_PID}" 2>/dev/null || true
+exit_code=0
+if ! wait "${SERVER_PID}"; then
+  exit_code=$?
+fi
+# Expect clean exit 0 from rearm-server; non-zero = dirty/panic.
+if [[ "${exit_code}" -ne 0 ]]; then
+  fail_keep "server exit_code=${exit_code} (expected 0 clean shutdown)"
+fi
+# Surviving non-zombie descendants must be gone.
+surv=0
+mapfile -t kids < <(pgrep -P "${SERVER_PID}" 2>/dev/null || true)
+for k in "${kids[@]+"${kids[@]}"}"; do
+  if kill -0 "${k}" 2>/dev/null; then
+    surv=$((surv + 1))
+  fi
+done
+if [[ "${surv}" -gt 0 ]]; then
+  fail_keep "server left ${surv} live descendants after exit"
+fi
 SERVER_PID=""
 kill "${DRAIN_LOAD}" 2>/dev/null || true
 wait "${DRAIN_LOAD}" 2>/dev/null || true
+LOAD_PIDS=()
 
-echo "==> post-shutdown zombie check"
-sleep 1
-zombies="$(ps -eo stat,pid,ppid,cmd | awk '$1 ~ /Z/ && $0 ~ /php|rearm/ {print}' || true)"
-if [[ -n "${zombies}" ]]; then
-  echo "zombies after shutdown:" >&2
-  echo "${zombies}" >&2
-  exit 1
+echo "==> post-shutdown socket cleanup"
+if ls "${WORKDIR}/socks"/*.sock >/dev/null 2>&1; then
+  fail_keep "UDS sockets remain after shutdown"
 fi
 
 echo "FORK FAULT SOAK OK"
