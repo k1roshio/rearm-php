@@ -1862,17 +1862,12 @@ impl PoolSet {
         let cpu_pct = (cpu_pct * 10.0).round() / 10.0;
 
         let effective_fork = self.donor.as_ref().is_some_and(|d| d.is_effective());
-        let (fork_ops, fork_fallbacks, forget_dropped, recover_failures, forget_pending, pending_ops) =
-            self.donor.as_ref().map(|d| {
-                (
-                    d.fork_ops(),
-                    d.fork_fallbacks(),
-                    d.forget_dropped(),
-                    d.recover_failures(),
-                    d.forget_queue_depth(),
-                    d.pending_ops(),
-                )
-            }).unwrap_or((0, 0, 0, 0, 0, 0));
+        let (fork_ops, fork_fallbacks) = self
+            .donor
+            .as_ref()
+            .map(|d| (d.fork_ops(), d.fork_fallbacks()))
+            .unwrap_or((0, 0));
+        let ctrl = self.donor.as_ref().map(|d| d.fork_control_metrics());
         let startup_mode = if effective_fork {
             "warm_fork"
         } else {
@@ -1888,10 +1883,20 @@ impl PoolSet {
             "startup_mode": startup_mode,
             "fork_ops": fork_ops,
             "fork_fallbacks": fork_fallbacks,
-            "forget_dropped": forget_dropped,
-            "recover_failures": recover_failures,
-            "forget_pending": forget_pending,
-            "fork_pending_ops": pending_ops,
+            "forget_dropped": ctrl.as_ref().map(|c| c.forget_dropped).unwrap_or(0),
+            "recover_failures": ctrl.as_ref().map(|c| c.recover_failures).unwrap_or(0),
+            "recover_attempts": ctrl.as_ref().map(|c| c.recover_attempts).unwrap_or(0),
+            "forget_pending": ctrl.as_ref().map(|c| c.forget_queued + c.forget_inflight).unwrap_or(0),
+            "forget_inflight": ctrl.as_ref().map(|c| c.forget_inflight).unwrap_or(0),
+            "forget_high_water": ctrl.as_ref().map(|c| c.forget_high_water).unwrap_or(0),
+            "fork_pending_ops": ctrl.as_ref().map(|c| c.pending_active + c.pending_abandoned + c.pending_resolving).unwrap_or(0),
+            "fork_pending_active": ctrl.as_ref().map(|c| c.pending_active).unwrap_or(0),
+            "fork_pending_abandoned": ctrl.as_ref().map(|c| c.pending_abandoned).unwrap_or(0),
+            "fork_pending_resolving": ctrl.as_ref().map(|c| c.pending_resolving).unwrap_or(0),
+            "oldest_fork_pending_ms": ctrl.as_ref().map(|c| c.oldest_pending_ms).unwrap_or(0),
+            "donor_lifecycle": ctrl.as_ref().map(|c| c.phase.clone()).unwrap_or_else(|| "none".into()),
+            "donor_epoch": ctrl.as_ref().and_then(|c| c.epoch),
+            "epoch_cancelling": ctrl.as_ref().map(|c| c.epoch_cancelling).unwrap_or(false),
             "totals": {
                 "started": started,
                 "busy": busy,
