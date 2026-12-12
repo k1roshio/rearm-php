@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::donor::{start_worker, DonorHandle};
-use crate::process::ProcessRegistry;
+use crate::process::{ProcessRegistry, SpawnGate};
 use crate::worker::Worker;
 use anyhow::{anyhow, Result};
 use rearm_protocol::{RequestFrame, ResponseFrame};
@@ -121,8 +121,8 @@ struct PoolInner {
     max_pending: usize,
     /// Wakes waiters / scale controller when free list or waiter pressure changes.
     wake: Notify,
-    /// When true, scale controller and monitor stop mutating capacity.
-    draining: std::sync::atomic::AtomicBool,
+    /// Shared drain / spawn authorization (also held by every Worker).
+    spawn_gate: Arc<SpawnGate>,
     /// Single process-identity registry for force-kill (outside worker IPC mutex).
     processes: Arc<ProcessRegistry>,
 }
@@ -272,7 +272,7 @@ impl PoolInner {
     /// Reserve and start up to `want` stopped workers in parallel.
     /// Returns successfully started ids (may be fewer than want).
     async fn scale_up_burst(self: &Arc<Self>, want: usize) -> Vec<usize> {
-        if self.draining.load(Ordering::Acquire) {
+        if !self.spawn_gate.may_spawn() {
             return Vec::new();
         }
         let want = want.max(1).min(self.scale_up_batch);
@@ -553,6 +553,7 @@ impl WorkerPool {
         let min = min.max(1);
         let max = max.max(min);
         let processes = Arc::new(ProcessRegistry::new(max));
+        let spawn_gate = SpawnGate::new();
         let mut slots = Vec::with_capacity(max);
         let mut started = vec![false; max];
         let idle_since = vec![None; max];
@@ -566,6 +567,7 @@ impl WorkerPool {
                 config.app_root.clone(),
                 sock_prefix,
                 Arc::clone(&processes),
+                Arc::clone(&spawn_gate),
             );
             slots.push(Mutex::new(worker));
         }
@@ -652,7 +654,7 @@ impl WorkerPool {
                 max_requests: config.max_requests,
                 max_pending: config.max_pending,
                 wake: Notify::new(),
-                draining: std::sync::atomic::AtomicBool::new(false),
+                spawn_gate,
                 processes,
             }),
         };
@@ -724,12 +726,8 @@ impl WorkerPool {
                     if recycle {
                         let mut worker = inner.slots[lease.id()].lock().await;
                         info!(worker = lease.id(), "recycling worker after request");
-                        if let Err(err) = restart_worker(
-                            &mut worker,
-                            &inner.donor,
-                            !inner.draining.load(Ordering::Acquire),
-                        )
-                        .await
+                        if let Err(err) =
+                            restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await
                         {
                             error!(worker = lease.id(), %err, "failed to recycle worker");
                         }
@@ -749,7 +747,7 @@ impl WorkerPool {
     }
 
     pub fn begin_drain(&self) {
-        self.inner.draining.store(true, Ordering::SeqCst);
+        self.inner.spawn_gate.begin_drain();
         self.inner.wake.notify_waiters();
     }
 
@@ -840,7 +838,7 @@ impl WorkerPool {
             let tick =
                 Duration::from_millis(inner.scale_up_queue.as_millis().clamp(25, 100) as u64);
             loop {
-                if inner.draining.load(Ordering::Acquire) {
+                if inner.spawn_gate.is_draining() {
                     info!(pool = %inner.name, "scale controller stopped (draining)");
                     return;
                 }
@@ -849,7 +847,7 @@ impl WorkerPool {
                     _ = inner.wake.notified() => {}
                     _ = tokio::time::sleep(tick) => {}
                 }
-                if inner.draining.load(Ordering::Acquire) {
+                if inner.spawn_gate.is_draining() {
                     info!(pool = %inner.name, "scale controller stopped (draining)");
                     return;
                 }
@@ -880,7 +878,7 @@ impl WorkerPool {
             let mut tick = interval(Duration::from_secs(2));
             loop {
                 tick.tick().await;
-                if inner.draining.load(Ordering::Acquire) {
+                if inner.spawn_gate.is_draining() {
                     info!(pool = %inner.name, "monitor stopped (draining)");
                     return;
                 }
@@ -913,11 +911,10 @@ impl WorkerPool {
                     let Ok(mut worker) = slot.try_lock() else {
                         continue;
                     };
-                    let allow_start = !inner.draining.load(Ordering::Acquire);
                     if worker.has_exited() {
                         warn!(worker = id, "monitor: worker exited; restarting");
                         if let Err(err) =
-                            restart_worker(&mut worker, &inner.donor, allow_start).await
+                            restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await
                         {
                             error!(worker = id, %err, "monitor restart failed");
                             let mut flags = inner.started.lock().unwrap_or_else(|e| e.into_inner());
@@ -936,7 +933,7 @@ impl WorkerPool {
                             "monitor: recycling idle worker"
                         );
                         if let Err(err) =
-                            restart_worker(&mut worker, &inner.donor, allow_start).await
+                            restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await
                         {
                             error!(worker = id, %err, "monitor recycle failed");
                         }
@@ -981,18 +978,22 @@ impl WorkerPool {
                     if let Ok(mut worker) = slot.try_lock() {
                         worker.force_kill();
                     } else {
-                        match self.inner.processes.force_kill(id) {
-                            Ok(()) => warn!(
+                        match self.inner.processes.force_kill(id, None) {
+                            crate::process::KillOutcome::Sent { pid, .. }
+                            | crate::process::KillOutcome::Gone { pid, .. } => warn!(
                                 pool = %self.inner.name,
                                 worker = id,
+                                pid,
                                 "force-killed busy worker via process registry"
                             ),
-                            Err(err) => warn!(
+                            crate::process::KillOutcome::Kept { pid, reason, .. } => warn!(
                                 pool = %self.inner.name,
                                 worker = id,
-                                %err,
-                                "force-kill via process registry failed"
+                                pid,
+                                %reason,
+                                "force-kill via process registry incomplete"
                             ),
+                            crate::process::KillOutcome::Empty => {}
                         }
                     }
                 }
@@ -1328,10 +1329,11 @@ fn path_matches(path: &str, pattern: &str) -> bool {
 async fn restart_worker(
     worker: &mut Worker,
     donor: &Option<DonorHandle>,
-    allow_start: bool,
+    spawn_gate: &SpawnGate,
 ) -> Result<()> {
     worker.shutdown().await;
-    if !allow_start {
+    // Re-check after shutdown — gate is the only spawn authorization.
+    if !spawn_gate.may_spawn() {
         return Err(anyhow!("pool draining; refusing worker start"));
     }
     start_worker(worker, donor).await
@@ -1344,10 +1346,9 @@ async fn run_on_worker(
     id: usize,
     request: RequestFrame,
 ) -> Result<(ResponseFrame, bool)> {
-    let allow_start = !inner.draining.load(Ordering::Acquire);
     let mut worker = inner.slots[id].lock().await;
     if worker.has_exited() {
-        restart_worker(&mut worker, &inner.donor, allow_start).await?;
+        restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await?;
         {
             let mut flags = inner.started.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = flags.get_mut(id) {
@@ -1368,13 +1369,13 @@ async fn run_on_worker(
         }
         Ok(Err(err)) => {
             worker.stream = None;
-            let _ = restart_worker(&mut worker, &inner.donor, allow_start).await;
+            let _ = restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await;
             Err(err)
         }
         Err(_) => {
             warn!(worker = id, "PHP worker handle timed out; restarting");
             worker.stream = None;
-            let _ = restart_worker(&mut worker, &inner.donor, allow_start).await;
+            let _ = restart_worker(&mut worker, &inner.donor, &inner.spawn_gate).await;
             Err(anyhow!("PHP worker timed out after 30s"))
         }
     }

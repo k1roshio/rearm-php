@@ -1,4 +1,4 @@
-use crate::process::ProcessRegistry;
+use crate::process::{KillOutcome, ProcessRegistry, SpawnGate};
 use crate::protocol_io::{read_response, write_frame, write_request};
 use anyhow::{anyhow, Context, Result};
 use rearm_protocol::RequestFrame;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::process::Child;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
 #[cfg(unix)]
@@ -44,6 +44,10 @@ pub struct Worker {
     pub forked_pid: Option<u32>,
     /// Supervisor process registry (shared with the pool force-kill path).
     processes: Arc<ProcessRegistry>,
+    /// Shared drain/spawn authorization (checked inside start, not via stale bool).
+    spawn_gate: Arc<SpawnGate>,
+    /// Generation token from the last successful registry registration.
+    registration: Option<u64>,
     pub stream: Option<WorkerStream>,
     pub requests_handled: u64,
     /// Last RSS sample from the pool monitor (avoids `/proc` on the request path).
@@ -51,6 +55,7 @@ pub struct Worker {
 }
 
 impl Worker {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: usize,
         sock_dir: &Path,
@@ -59,6 +64,7 @@ impl Worker {
         app_root: PathBuf,
         sock_prefix: &str,
         processes: Arc<ProcessRegistry>,
+        spawn_gate: Arc<SpawnGate>,
     ) -> Self {
         let sock_path = sock_dir.join(format!("{sock_prefix}-{id}.sock"));
         Self {
@@ -70,6 +76,8 @@ impl Worker {
             child: None,
             forked_pid: None,
             processes,
+            spawn_gate,
+            registration: None,
             stream: None,
             requests_handled: 0,
             cached_rss_mb: None,
@@ -81,19 +89,23 @@ impl Worker {
             .or_else(|| self.child.as_ref().and_then(|c| c.id()))
     }
 
-    fn publish_process(&self) -> Result<()> {
+    fn publish_process(&mut self) -> Result<()> {
         let Some(pid) = self.pid() else {
-            self.processes.clear(self.id);
             return Err(anyhow!("worker {} has no pid to register", self.id));
         };
-        self.processes
+        let gen = self
+            .processes
             .register(self.id, pid)
             .map_err(|err| anyhow!("register process identity pid={pid}: {err}"))?;
+        self.registration = Some(gen);
         Ok(())
     }
 
     /// Spawn the PHP process and wait until the socket accepts connections.
     pub async fn start(&mut self) -> Result<()> {
+        if !self.spawn_gate.may_spawn() {
+            return Err(anyhow!("spawn refused: pool draining"));
+        }
         #[cfg(not(unix))]
         {
             let _ = self.id;
@@ -105,6 +117,9 @@ impl Worker {
         #[cfg(unix)]
         {
             self.cleanup_sock().await?;
+            if !self.spawn_gate.may_spawn() {
+                return Err(anyhow!("spawn refused: pool draining"));
+            }
 
             let role = if self
                 .sock_path
@@ -175,6 +190,9 @@ impl Worker {
 
     /// Adopt a PHP process created by the donor via `pcntl_fork`.
     pub async fn attach_forked(&mut self, pid: u32) -> Result<()> {
+        if !self.spawn_gate.may_spawn() {
+            return Err(anyhow!("attach refused: pool draining"));
+        }
         #[cfg(not(unix))]
         {
             let _ = pid;
@@ -190,9 +208,10 @@ impl Worker {
             self.requests_handled = 0;
             self.cached_rss_mb = None;
             self.stream = None;
-            // Register before connect retry so force-kill can find the child.
+            // Register immediately (pidfd). If this fails the child may already
+            // be gone or un-ownable — do not invent a bare-PID kill.
             if let Err(err) = self.publish_process() {
-                self.force_kill();
+                self.forked_pid = None;
                 return Err(err);
             }
             match self.connect_with_retry(Duration::from_secs(10)).await {
@@ -222,25 +241,11 @@ impl Worker {
     }
 
     #[cfg(unix)]
-    async fn connect_with_retry(&mut self, timeout: Duration) -> Result<()> {
+    async fn connect_with_retry(&mut self, limit: Duration) -> Result<()> {
         let start = tokio::time::Instant::now();
         loop {
-            if let Some(child) = self.child.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    return Err(anyhow!(
-                        "worker {} exited during startup with {status}",
-                        self.id
-                    ));
-                }
-            }
-            if let Some(pid) = self.forked_pid {
-                if unsafe { libc::kill(pid as i32, 0) } != 0 {
-                    self.forked_pid = None;
-                    return Err(anyhow!(
-                        "forked worker {} pid {pid} exited during connect",
-                        self.id
-                    ));
-                }
+            if !self.is_alive() {
+                return Err(anyhow!("worker {} process exited during connect", self.id));
             }
 
             match UnixStream::connect(&self.sock_path).await {
@@ -250,7 +255,7 @@ impl Worker {
                     return Ok(());
                 }
                 Err(err) => {
-                    if start.elapsed() > timeout {
+                    if start.elapsed() > limit {
                         return Err(anyhow!(
                             "timed out connecting to worker {} at {}: {err}",
                             self.id,
@@ -263,63 +268,35 @@ impl Worker {
         }
     }
 
-    /// Ensure a live stream, reconnecting if needed.
-    pub async fn ensure_connected(&mut self) -> Result<()> {
+    /// Reattach to an existing PHP process socket. Never spawns.
+    pub async fn reconnect_existing(&mut self) -> Result<()> {
         if self.stream.is_some() {
             return Ok(());
         }
-
-        // Reap exited Child handles so is_alive() does not lie via a stale pid.
-        if let Some(child) = self.child.as_mut() {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                self.child = None;
-            }
+        if !self.is_alive() {
+            return Err(anyhow!("worker {} process not alive", self.id));
         }
-
-        // Forked or cold-spawned: if the PHP process is still up, just reattach
-        // to its listen socket (idle disconnect / Broken pipe). Only start()
-        // when the process is actually gone.
-        if self.is_alive() {
-            #[cfg(unix)]
-            {
-                return self.connect_with_retry(Duration::from_secs(5)).await;
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(anyhow!(
-                    "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
-                ));
-            }
+        #[cfg(unix)]
+        {
+            return self.connect_with_retry(Duration::from_secs(5)).await;
         }
-
-        self.start().await
+        #[cfg(not(unix))]
+        {
+            Err(anyhow!(
+                "rearm-server PHP workers require Unix domain sockets (Linux/WSL)"
+            ))
+        }
     }
 
-    /// Drop the TCP/UDS stream and try to reattach to the same PHP process.
-    /// Falls back to a full restart only when reconnect fails (process gone).
-    async fn recover_stream(&mut self, reason: &str, err: &anyhow::Error) -> Result<()> {
-        warn!(worker = self.id, %err, "{reason}; reconnecting");
-        self.stream = None;
-        match self.ensure_connected().await {
-            Ok(()) => {
-                info!(
-                    worker = self.id,
-                    "reconnected to PHP worker without restart"
-                );
-                Ok(())
-            }
-            Err(reconnect_err) => {
-                warn!(
-                    worker = self.id,
-                    error = %reconnect_err,
-                    "reconnect failed; restarting worker"
-                );
-                self.restart().await
-            }
-        }
+    /// Ensure a live stream without spawning a new PHP process.
+    pub async fn ensure_connected(&mut self) -> Result<()> {
+        self.reconnect_existing().await
     }
 
     /// Send a request frame and await the matching response.
+    ///
+    /// Write failures are **not** retried: a partial write has unknown outcome
+    /// and must not double-dispatch side effects. Supervisor recovers the slot.
     pub async fn handle(
         &mut self,
         request: &RequestFrame,
@@ -332,12 +309,10 @@ impl Worker {
                 .as_mut()
                 .ok_or_else(|| anyhow!("worker {} has no stream", self.id))?;
             if let Err(err) = write_request(stream, request).await {
-                self.recover_stream("write failed", &err).await?;
-                let stream = self
-                    .stream
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("worker {} recover failed", self.id))?;
-                write_request(stream, request).await?;
+                self.stream = None;
+                return Err(
+                    err.context("IPC write failed; not retrying (unknown dispatch outcome)")
+                );
             }
         }
 
@@ -350,8 +325,7 @@ impl Worker {
         {
             Ok(r) => r,
             Err(err) => {
-                // Current request is lost; heal the stream for the next one.
-                let _ = self.recover_stream("read failed", &err).await;
+                self.stream = None;
                 return Err(err);
             }
         };
@@ -360,22 +334,32 @@ impl Worker {
         Ok(response)
     }
 
-    /// Sync kill for cancellation paths (Drop). Clears stream and child handle.
+    /// Sync kill for cancellation paths. Clears stream and child handle.
     pub fn force_kill(&mut self) {
         self.stream = None;
-        // Cold-spawned workers: OS Child handle is authoritative ownership.
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
-        // Forked workers have no Child — identity-safe kill via registry only.
-        // Never rebuild a handle from a stale numeric PID.
         self.forked_pid = None;
-        if let Err(err) = self.processes.force_kill(self.id) {
-            warn!(worker = self.id, %err, "registry force-kill incomplete");
-            // Keep registry entry on failure; only clear when kill succeeded/gone.
-        } else {
-            // force_kill already cleared on success/gone; ensure clear if empty.
-            self.processes.clear(self.id);
+        let gen = self.registration.take();
+        match self.processes.force_kill(self.id, gen) {
+            KillOutcome::Kept {
+                generation,
+                pid,
+                reason,
+            } => {
+                // Restore token so a later retry can target the same entry.
+                self.registration = Some(generation);
+                warn!(
+                    worker = self.id,
+                    pid,
+                    generation,
+                    %reason,
+                    "registry force-kill incomplete; keeping registration"
+                );
+                return;
+            }
+            KillOutcome::Empty | KillOutcome::Sent { .. } | KillOutcome::Gone { .. } => {}
         }
         #[cfg(unix)]
         {
@@ -383,65 +367,55 @@ impl Worker {
         }
     }
 
-    /// Best-effort graceful shutdown via control frame, then kill.
+    /// Graceful control frame on the **existing** stream only — never spawn.
     pub async fn shutdown(&mut self) {
-        if let Ok(()) = self.ensure_connected().await {
+        if let Some(stream) = self.stream.as_mut() {
             let frame = RequestFrame::shutdown();
-            if let Some(stream) = self.stream.as_mut() {
-                let _ = write_frame(stream, &frame).await;
-                sleep(Duration::from_millis(200)).await;
-            }
+            let _ = timeout(Duration::from_millis(200), write_frame(stream, &frame)).await;
         }
         self.force_kill();
         info!(worker = self.id, "worker shut down");
     }
 
-    /// Force restart: shutdown then start.
+    /// Force restart: shutdown then start (start respects spawn gate).
+    #[allow(dead_code)] // supervisor path uses pool::restart_worker
     pub async fn restart(&mut self) -> Result<()> {
         warn!(worker = self.id, "restarting worker");
         self.shutdown().await;
         self.start().await
     }
 
-    /// True when the OS process has exited.
+    /// True when the OS process has exited / is unregistered.
     pub fn has_exited(&mut self) -> bool {
-        if let Some(child) = self.child.as_mut() {
-            return matches!(child.try_wait(), Ok(Some(_)));
-        }
-        // Forked PIDs are not our children — never waitpid (ECHILD ≠ dead).
-        // Liveness is kill(pid, 0); zombies are reaped by the PHP donor.
-        if self.forked_pid.is_some() {
-            if self.is_alive() {
-                return false;
-            }
-            self.forked_pid = None;
-            self.stream = None;
-            self.cached_rss_mb = None;
-            self.processes.clear(self.id);
-            return true;
-        }
         !self.is_alive()
     }
 
-    /// Best-effort liveness via `kill(pid, 0)` / child presence (no wait).
-    pub fn is_alive(&self) -> bool {
-        if let Some(pid) = self.pid() {
-            #[cfg(unix)]
-            {
-                return unsafe { libc::kill(pid as i32, 0) } == 0;
+    /// Liveness via Child.try_wait and/or registry pidfd — never bare kill(pid,0).
+    pub fn is_alive(&mut self) -> bool {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.child = None;
+                    return false;
+                }
+                Ok(None) => return true,
+                Err(_) => {}
             }
-            #[cfg(not(unix))]
-            {
-                let _ = pid;
-                return self.child.is_some();
-            }
+        }
+        if let Some(gen) = self.registration {
+            return self.processes.is_alive(self.id, gen);
         }
         false
     }
 
     /// RSS of the worker process in MiB, via `/proc` then sysinfo.
+    /// Samples only when the registered generation still owns the process.
     pub fn rss_mb(&self) -> Option<u64> {
-        let pid = self.pid()?;
+        let gen = self.registration?;
+        if !self.processes.is_alive(self.id, gen) {
+            return None;
+        }
+        let pid = self.processes.get_pid(self.id)?;
         if let Some(mb) = rss_mb_from_proc(pid) {
             return Some(mb);
         }

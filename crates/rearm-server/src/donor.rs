@@ -1,7 +1,7 @@
 //! Shared warm PHP donor: boots Laravel once, then `pcntl_fork`s children for scale-up.
 
 use crate::config::Config;
-use crate::process::ProcessRegistry;
+use crate::process::{ProcessRegistry, SpawnGate};
 use crate::worker::Worker;
 use anyhow::{anyhow, Context, Result};
 use rearm_protocol::RequestFrame;
@@ -33,6 +33,7 @@ impl DonorHandle {
     pub async fn start(config: &Config) -> Result<Self> {
         tokio::fs::create_dir_all(&config.sock_dir).await?;
         let processes = Arc::new(ProcessRegistry::new(1));
+        let spawn_gate = SpawnGate::new();
         let mut worker = Worker::new(
             0,
             &config.sock_dir,
@@ -41,6 +42,7 @@ impl DonorHandle {
             config.app_root.clone(),
             "donor",
             processes,
+            spawn_gate,
         );
         worker.start().await.context("start PHP donor worker")?;
         info!(
@@ -131,7 +133,7 @@ impl DonorHandle {
 
     /// Snapshot for `/__rearm/metrics`: pid + liveness (+ RSS when available).
     pub async fn metrics_status(&self) -> (Option<u32>, bool, Option<u64>) {
-        let donor = self.inner.lock().await;
+        let mut donor = self.inner.lock().await;
         let pid = donor.pid();
         let alive = donor.is_alive();
         let rss_mb = donor.rss_mb();
