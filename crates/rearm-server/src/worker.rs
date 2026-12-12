@@ -52,6 +52,8 @@ pub struct Worker {
     registration: Option<u64>,
     /// Set when SIGKILL failed; blocks restart until supervisor clears.
     quarantined: bool,
+    /// Warm-fork op in flight (before pid/registration) — blocks Empty reuse.
+    fork_resolving: bool,
     pub stream: Option<WorkerStream>,
     pub requests_handled: u64,
     /// Last RSS sample from the pool monitor (avoids `/proc` on the request path).
@@ -83,6 +85,7 @@ impl Worker {
             spawn_gate,
             registration: None,
             quarantined: false,
+            fork_resolving: false,
             stream: None,
             requests_handled: 0,
             cached_rss_mb: None,
@@ -110,9 +113,20 @@ impl Worker {
     /// True when this slot still owns a live process or quarantine token.
     pub fn owns_process(&self) -> bool {
         self.quarantined
+            || self.fork_resolving
             || self.registration.is_some()
             || self.child.is_some()
             || self.forked_pid.is_some()
+    }
+
+    /// Durable local mark for an in-flight warm-fork operation.
+    pub fn mark_fork_resolving(&mut self) {
+        self.fork_resolving = true;
+    }
+
+    /// Clear resolving flag after successful commit (process still owned via registration).
+    pub fn clear_fork_resolving_only(&mut self) {
+        self.fork_resolving = false;
     }
 
     /// Spawn the PHP process and wait until the socket accepts connections.
@@ -308,6 +322,7 @@ impl Worker {
     pub fn clear_failed_attach(&mut self) {
         self.stream = None;
         self.forked_pid = None;
+        self.fork_resolving = false;
         if let Some(gen) = self.registration.take() {
             self.processes.clear_if_generation(self.id, gen);
         }
@@ -317,6 +332,7 @@ impl Worker {
     /// Abort incomplete — keep quarantine so nothing reuses the slot blindly.
     pub fn quarantine_failed_attach(&mut self) {
         self.stream = None;
+        self.fork_resolving = true;
         // Keep registration if present so force paths can still signal.
         self.quarantined = true;
     }

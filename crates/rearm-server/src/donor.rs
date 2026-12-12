@@ -56,11 +56,14 @@ impl ForkOutcome {
 
 /// Durable in-flight fork op — survives Drop/cancel until reconciled.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // identity retained for future supervisor reconciliation / metrics
 struct PendingFork {
+    #[allow(dead_code)]
     operation_id: String,
     worker_id: usize,
+    #[allow(dead_code)]
     sock: String,
+    #[allow(dead_code)]
+    slot_gen: u64,
 }
 
 /// Process-wide donor used by every WorkerPool (short and long).
@@ -88,6 +91,11 @@ struct ForkResponseBody {
     error: Option<String>,
     #[serde(default)]
     replay: bool,
+    #[serde(default)]
+    tombstone: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    epoch: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +113,54 @@ struct ForkControlBody {
     pid: Option<u32>,
     #[serde(default)]
     acked: Option<bool>,
+    #[serde(default)]
+    operation_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    epoch: Option<u64>,
+}
+
+/// Fail-closed parse of a control response for a known operation_id.
+fn parse_control_outcome(
+    expected_op: &str,
+    body: &ForkControlBody,
+    require_reaped_for_abort: bool,
+) -> ForkOutcome {
+    match body.operation_id.as_deref() {
+        Some(op) if op == expected_op => {}
+        Some(_) => return ForkOutcome::Unknown,
+        None => return ForkOutcome::Unknown, // mandatory op_id
+    }
+    let Some(raw) = body.outcome.as_deref() else {
+        return ForkOutcome::Unknown; // no legacy ok/acked inference
+    };
+    let outcome = ForkOutcome::from_php(raw);
+    match outcome {
+        ForkOutcome::Committed => {
+            if body.ok && body.acked.unwrap_or(true) {
+                ForkOutcome::Committed
+            } else {
+                ForkOutcome::Unknown
+            }
+        }
+        ForkOutcome::AbortedReaped => {
+            let _ = require_reaped_for_abort;
+            if body.ok && body.reaped == Some(true) {
+                ForkOutcome::AbortedReaped
+            } else {
+                ForkOutcome::Unknown
+            }
+        }
+        ForkOutcome::NeverCreated => {
+            if body.ok {
+                ForkOutcome::NeverCreated
+            } else {
+                ForkOutcome::Unknown
+            }
+        }
+        ForkOutcome::Pending => ForkOutcome::Pending,
+        ForkOutcome::Unknown => ForkOutcome::Unknown,
+    }
 }
 
 /// Whether this host can run transactional warm fork (Linux + pcntl path).
@@ -192,6 +248,20 @@ impl DonorHandle {
             ));
         }
 
+        // Refuse overlapping ops for the same slot until terminal.
+        {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.values().any(|p| p.worker_id == target.id) {
+                return Err(ForkError::new(
+                    ForkOutcome::Unknown,
+                    anyhow!(
+                        "fork refused: slot {} still has unresolved pending fork",
+                        target.id
+                    ),
+                ));
+            }
+        }
+
         let operation_id = Uuid::new_v4().to_string();
         let sock = target.sock_path.to_string_lossy().into_owned();
         {
@@ -202,17 +272,23 @@ impl DonorHandle {
                     operation_id: operation_id.clone(),
                     worker_id: target.id,
                     sock: sock.clone(),
+                    slot_gen: 0,
                 },
             );
         }
+        // Mark local ownership so cancel/Empty paths see owns_process until resolved.
+        target.mark_fork_resolving();
 
         if let Err(err) = target.cleanup_sock().await {
             let outcome = self
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            self.forget_if_terminal(&operation_id, &outcome);
-            return Err(ForkError::new(outcome, err.context("cleanup_sock before fork")));
+            self.finish_op(target, &operation_id, outcome);
+            return Err(ForkError::new(
+                outcome,
+                err.context("cleanup_sock before fork"),
+            ));
         }
 
         let id = target.id.to_string();
@@ -244,8 +320,7 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(ForkOutcome::Unknown);
-                    self.forget_if_terminal(&operation_id, &outcome);
-                    target.quarantine_failed_attach();
+                    self.finish_op(target, &operation_id, outcome);
                     return Err(ForkError::new(
                         if outcome.allows_cold_fallback() {
                             outcome
@@ -262,10 +337,7 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(ForkOutcome::Unknown);
-                    self.forget_if_terminal(&operation_id, &outcome);
-                    if !outcome.allows_cold_fallback() {
-                        target.quarantine_failed_attach();
-                    }
+                    self.finish_op(target, &operation_id, outcome);
                     return Err(ForkError::new(
                         outcome,
                         anyhow!("donor fork timed out after 10s (op={operation_id})"),
@@ -280,10 +352,7 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            self.forget_if_terminal(&operation_id, &outcome);
-            if !outcome.allows_cold_fallback() {
-                target.quarantine_failed_attach();
-            }
+            self.finish_op(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -301,10 +370,7 @@ impl DonorHandle {
                     .abort_until_terminal(&operation_id)
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
-                self.forget_if_terminal(&operation_id, &outcome);
-                if !outcome.allows_cold_fallback() {
-                    target.quarantine_failed_attach();
-                }
+                self.finish_op(target, &operation_id, outcome);
                 return Err(ForkError::new(
                     outcome,
                     anyhow!(err).context("parse donor fork JSON body"),
@@ -312,29 +378,33 @@ impl DonorHandle {
             }
         };
 
-        if let Some(op) = parsed.operation_id.as_deref() {
-            if op != operation_id {
-                let outcome = self
-                    .abort_until_terminal(&operation_id)
-                    .await
-                    .unwrap_or(ForkOutcome::Unknown);
-                self.forget_if_terminal(&operation_id, &outcome);
-                target.quarantine_failed_attach();
-                return Err(ForkError::new(
-                    ForkOutcome::Unknown,
-                    anyhow!("donor fork operation_id mismatch"),
-                ));
-            }
-        } else {
+        if parsed.operation_id.as_deref() != Some(operation_id.as_str()) {
             let outcome = self
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            self.forget_if_terminal(&operation_id, &outcome);
-            target.quarantine_failed_attach();
+            self.finish_op(target, &operation_id, outcome);
             return Err(ForkError::new(
                 ForkOutcome::Unknown,
-                anyhow!("donor fork missing operation_id"),
+                anyhow!("donor fork missing/mismatched operation_id"),
+            ));
+        }
+
+        // Tombstone replay of FORK must not attach — STATUS/Abort only.
+        if parsed.tombstone {
+            let php_out = parsed
+                .outcome
+                .as_deref()
+                .map(ForkOutcome::from_php)
+                .unwrap_or(ForkOutcome::Unknown);
+            self.finish_op(target, &operation_id, php_out);
+            return Err(ForkError::new(
+                if php_out.allows_cold_fallback() {
+                    php_out
+                } else {
+                    ForkOutcome::Unknown
+                },
+                anyhow!("donor fork returned terminal tombstone; refusing attach"),
             ));
         }
 
@@ -351,10 +421,7 @@ impl DonorHandle {
                     .await
                     .unwrap_or(ForkOutcome::Unknown)
             };
-            self.forget_if_terminal(&operation_id, &outcome);
-            if !outcome.allows_cold_fallback() {
-                target.quarantine_failed_attach();
-            }
+            self.finish_op(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -364,13 +431,27 @@ impl DonorHandle {
             ));
         }
 
+        if parsed.outcome.as_deref() != Some("pending") {
+            let outcome = self
+                .abort_until_terminal(&operation_id)
+                .await
+                .unwrap_or(ForkOutcome::Unknown);
+            self.finish_op(target, &operation_id, outcome);
+            return Err(ForkError::new(
+                ForkOutcome::Unknown,
+                anyhow!(
+                    "donor fork ok without outcome=pending (got {:?})",
+                    parsed.outcome
+                ),
+            ));
+        }
+
         let Some(pid) = parsed.pid else {
             let outcome = self
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            self.forget_if_terminal(&operation_id, &outcome);
-            target.quarantine_failed_attach();
+            self.finish_op(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!("donor fork ok but missing pid"),
@@ -390,7 +471,7 @@ impl DonorHandle {
         match target.attach_forked_pending(pid).await {
             Ok(()) => match self.confirm_commit(&operation_id).await {
                 Ok(ForkOutcome::Committed) => {
-                    self.forget_if_terminal(&operation_id, &ForkOutcome::Committed);
+                    self.finish_op_committed(target, &operation_id);
                     self.fork_ops.fetch_add(1, Ordering::Relaxed);
                     info!(
                         worker = target.id,
@@ -405,13 +486,11 @@ impl DonorHandle {
                         Ok(o) => *o,
                         Err(e) => e.outcome,
                     };
-                    // Connected without confirmed ACK — never treat as Ready; Abort if pending.
                     let abort_out = self
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(prior);
-                    self.forget_if_terminal(&operation_id, &abort_out);
-                    target.quarantine_failed_attach();
+                    self.finish_op(target, &operation_id, abort_out);
                     Err(ForkError::new(
                         ForkOutcome::Unknown,
                         anyhow!("fork ACK/STATUS not committed (outcome={abort_out:?})"),
@@ -423,12 +502,7 @@ impl DonorHandle {
                     .abort_until_terminal(&operation_id)
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
-                self.forget_if_terminal(&operation_id, &outcome);
-                if outcome.allows_cold_fallback() {
-                    target.clear_failed_attach();
-                } else {
-                    target.quarantine_failed_attach();
-                }
+                self.finish_op(target, &operation_id, outcome);
                 Err(ForkError::new(
                     outcome,
                     err.context("fork attach failed"),
@@ -440,26 +514,13 @@ impl DonorHandle {
     async fn confirm_commit(&self, operation_id: &str) -> Result<ForkOutcome, ForkError> {
         match self.control_op("fork-ack", operation_id).await {
             Ok(body) => {
-                let outcome = body
-                    .outcome
-                    .as_deref()
-                    .map(ForkOutcome::from_php)
-                    .unwrap_or(if body.ok && body.acked.unwrap_or(false) {
-                        ForkOutcome::Committed
-                    } else {
-                        ForkOutcome::Unknown
-                    });
+                let outcome = parse_control_outcome(operation_id, &body, false);
                 if outcome == ForkOutcome::Committed {
                     return Ok(ForkOutcome::Committed);
                 }
-                // Lost ACK race: query STATUS before Abort.
                 match self.control_op("fork-status", operation_id).await {
                     Ok(st) => {
-                        let st_out = st
-                            .outcome
-                            .as_deref()
-                            .map(ForkOutcome::from_php)
-                            .unwrap_or(ForkOutcome::Unknown);
+                        let st_out = parse_control_outcome(operation_id, &st, false);
                         if st_out == ForkOutcome::Committed {
                             return Ok(ForkOutcome::Committed);
                         }
@@ -474,29 +535,22 @@ impl DonorHandle {
                     )),
                 }
             }
-            Err(err) => {
-                // Response lost — STATUS before blind Abort.
-                match self.control_op("fork-status", operation_id).await {
-                    Ok(st) => {
-                        let st_out = st
-                            .outcome
-                            .as_deref()
-                            .map(ForkOutcome::from_php)
-                            .unwrap_or(ForkOutcome::Unknown);
-                        if st_out == ForkOutcome::Committed {
-                            return Ok(ForkOutcome::Committed);
-                        }
-                        Err(ForkError::new(
-                            st_out,
-                            err.context(format!("fork-ack failed; status={st_out:?}")),
-                        ))
+            Err(err) => match self.control_op("fork-status", operation_id).await {
+                Ok(st) => {
+                    let st_out = parse_control_outcome(operation_id, &st, false);
+                    if st_out == ForkOutcome::Committed {
+                        return Ok(ForkOutcome::Committed);
                     }
-                    Err(st_err) => Err(ForkError::new(
-                        ForkOutcome::Unknown,
-                        err.context(format!("fork-ack and status failed: {st_err}")),
-                    )),
+                    Err(ForkError::new(
+                        st_out,
+                        err.context(format!("fork-ack failed; status={st_out:?}")),
+                    ))
                 }
-            }
+                Err(st_err) => Err(ForkError::new(
+                    ForkOutcome::Unknown,
+                    err.context(format!("fork-ack and status failed: {st_err}")),
+                )),
+            },
         }
     }
 
@@ -506,22 +560,12 @@ impl DonorHandle {
         for _ in 0..3 {
             match self.control_op("fork-abort", operation_id).await {
                 Ok(body) => {
-                    last = body
-                        .outcome
-                        .as_deref()
-                        .map(ForkOutcome::from_php)
-                        .unwrap_or(if body.ok && body.reaped == Some(true) {
-                            ForkOutcome::AbortedReaped
-                        } else if body.ok {
-                            ForkOutcome::NeverCreated
-                        } else {
-                            ForkOutcome::Unknown
-                        });
-                    if last.allows_cold_fallback() || last == ForkOutcome::Committed {
-                        // Committed tombstone: do not kill; treat as Unknown for fallback.
-                        if last == ForkOutcome::Committed {
-                            return Ok(ForkOutcome::Unknown);
-                        }
+                    last = parse_control_outcome(operation_id, &body, true);
+                    if last == ForkOutcome::Committed {
+                        // Committed tombstone: do not kill; no cold fallback.
+                        return Ok(ForkOutcome::Unknown);
+                    }
+                    if last.allows_cold_fallback() {
                         return Ok(last);
                     }
                 }
@@ -535,15 +579,42 @@ impl DonorHandle {
         Ok(last)
     }
 
-    fn forget_if_terminal(&self, operation_id: &str, outcome: &ForkOutcome) {
+    fn finish_op_committed(&self, target: &mut Worker, operation_id: &str) {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(operation_id);
+        }
+        target.clear_fork_resolving_only();
+        // Best-effort: allow PHP to GC tombstone after Rust accepted Committed.
+        let donor = self.clone();
+        let op = operation_id.to_string();
+        tokio::spawn(async move {
+            let _ = donor.control_op("fork-forget", &op).await;
+        });
+    }
+
+    fn finish_op(&self, target: &mut Worker, operation_id: &str, outcome: ForkOutcome) {
         if matches!(
             outcome,
-            ForkOutcome::AbortedReaped
-                | ForkOutcome::NeverCreated
-                | ForkOutcome::Committed
+            ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated | ForkOutcome::Committed
         ) {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.remove(operation_id);
+        }
+        if outcome.allows_cold_fallback() {
+            target.clear_failed_attach();
+        } else {
+            target.quarantine_failed_attach();
+        }
+        if matches!(
+            outcome,
+            ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated | ForkOutcome::Committed
+        ) {
+            let donor = self.clone();
+            let op = operation_id.to_string();
+            tokio::spawn(async move {
+                let _ = donor.control_op("fork-forget", &op).await;
+            });
         }
     }
 
@@ -597,7 +668,13 @@ impl DonorHandle {
         for op in ops {
             match self.abort_until_terminal(&op).await {
                 Ok(out) if out.allows_cold_fallback() => {
-                    self.forget_if_terminal(&op, &out);
+                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.remove(&op);
+                    let donor = self.clone();
+                    let op2 = op.clone();
+                    tokio::spawn(async move {
+                        let _ = donor.control_op("fork-forget", &op2).await;
+                    });
                 }
                 Ok(out) => {
                     warn!(%op, ?out, "donor shutdown: pending fork not terminal");
@@ -675,16 +752,15 @@ pub async fn start_worker(target: &mut Worker, donor: &Option<DonorHandle>) -> R
                         "warm fork failed"
                     );
                     if !outcome.allows_cold_fallback() || target.owns_process() {
-                        donor.record_fallback();
                         return Err(anyhow!(
                             "warm fork outcome={outcome:?} refuses cold spawn: {source}"
                         ));
                     }
-                    donor.record_fallback();
                     warn!(
                         worker = target.id,
                         "warm fork aborted/reaped; falling back to cold spawn"
                     );
+                    donor.record_fallback();
                 }
             }
         }
@@ -713,5 +789,70 @@ mod tests {
         );
         assert_eq!(ForkOutcome::from_php("committed"), ForkOutcome::Committed);
         assert_eq!(ForkOutcome::from_php("bogus"), ForkOutcome::Unknown);
+    }
+
+    #[test]
+    fn control_parse_fail_closed() {
+        let op = "op-1";
+        // Missing operation_id
+        let body = ForkControlBody {
+            ok: true,
+            error: None,
+            outcome: Some("committed".into()),
+            reaped: None,
+            pid: Some(1),
+            acked: Some(true),
+            operation_id: None,
+            epoch: None,
+        };
+        assert_eq!(
+            parse_control_outcome(op, &body, false),
+            ForkOutcome::Unknown
+        );
+        // aborted_reaped without reaped=true
+        let body = ForkControlBody {
+            ok: true,
+            error: None,
+            outcome: Some("aborted_reaped".into()),
+            reaped: Some(false),
+            pid: Some(1),
+            acked: None,
+            operation_id: Some(op.into()),
+            epoch: Some(1),
+        };
+        assert_eq!(
+            parse_control_outcome(op, &body, true),
+            ForkOutcome::Unknown
+        );
+        // legacy ok without outcome
+        let body = ForkControlBody {
+            ok: true,
+            error: None,
+            outcome: None,
+            reaped: Some(true),
+            pid: None,
+            acked: Some(true),
+            operation_id: Some(op.into()),
+            epoch: None,
+        };
+        assert_eq!(
+            parse_control_outcome(op, &body, true),
+            ForkOutcome::Unknown
+        );
+        // valid committed
+        let body = ForkControlBody {
+            ok: true,
+            error: None,
+            outcome: Some("committed".into()),
+            reaped: Some(false),
+            pid: Some(42),
+            acked: Some(true),
+            operation_id: Some(op.into()),
+            epoch: Some(1),
+        };
+        assert_eq!(
+            parse_control_outcome(op, &body, false),
+            ForkOutcome::Committed
+        );
     }
 }

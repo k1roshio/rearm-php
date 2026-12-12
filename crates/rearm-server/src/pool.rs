@@ -474,10 +474,10 @@ impl PoolInner {
 
     /// Recovering → Busy under an active lease after successful restart.
     fn complete_recovery_under_lease(&self, id: usize, lease_gen: u64) -> bool {
+        let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
         if !self.spawn_gate.may_spawn() {
             return false;
         }
-        let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
         sched.complete_recovery(id, lease_gen)
     }
 
@@ -494,41 +494,35 @@ impl PoolInner {
     /// Give `id` to the oldest live waiter as a lease, or park it in `free`.
     /// Cancelled receivers are handled iteratively (no Drop→release recursion).
     ///
-    /// Waiter pop + Ready→Busy happen under `wait_q` then `sched` without dropping
-    /// the waiter when take_ready fails (pushed back to front).
+    /// Lock order: `wait_q` then `sched` — held together for pop+take so a
+    /// newcomer cannot cut FIFO between the two steps.
     fn handoff_or_park(self: &Arc<Self>, mut id: usize) {
-        if self.spawn_gate.is_draining() {
-            // Drain: park Ready workers but do not hand off to new waiters.
-            let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
-            sched.park_ready(id);
-            return;
-        }
         loop {
-            let entry = {
+            let (entry, gen) = {
                 let mut q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
-                // Skip dead waiters under the lock.
-                loop {
+                let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
+                if self.spawn_gate.is_draining() {
+                    sched.park_ready(id);
+                    return;
+                }
+                // Skip dead waiters under both locks.
+                let entry = loop {
                     match q.pop_front() {
                         Some(e) if e.alive.load(Ordering::Relaxed) => break Some(e),
                         Some(_) => continue,
                         None => break None,
                     }
-                }
-            };
-            let Some(entry) = entry else {
-                let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
-                sched.park_ready(id);
-                self.wake.notify_one();
-                return;
-            };
-            let gen = {
-                let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
+                };
+                let Some(entry) = entry else {
+                    sched.park_ready(id);
+                    drop(sched);
+                    drop(q);
+                    self.wake.notify_one();
+                    return;
+                };
                 match sched.take_ready(id) {
-                    Some(gen) => gen,
+                    Some(gen) => (entry, gen),
                     None => {
-                        // Slot no longer Ready — restore waiter so it is not lost.
-                        drop(sched);
-                        let mut q = self.wait_q.lock().unwrap_or_else(|e| e.into_inner());
                         q.push_front(entry);
                         return;
                     }
