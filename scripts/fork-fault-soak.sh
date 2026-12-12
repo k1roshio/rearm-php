@@ -263,34 +263,69 @@ if z:
 PY
 }
 
-# Negative control: orphan detector + non-zero exit must be able to fail the harness.
+# Shared validators used by both production gate and negative controls.
+assert_orphan_watch_clean() {
+  local watch_name="$1"
+  local -n watch_ref="$watch_name"
+  for id in "${watch_ref[@]+"${watch_ref[@]}"}"; do
+    local pid="${id%%:*}"
+    local st="${id#*:}"
+    if [[ -z "${st}" ]]; then
+      echo "orphan watch entry missing starttime pid=${pid}" >&2
+      return 1
+    fi
+    if [[ -e "/proc/${pid}" ]]; then
+      local cur
+      cur="$(proc_starttime "${pid}" || true)"
+      if [[ "${cur}" == "${st}" ]]; then
+        echo "orphan/surviving pid=${pid} starttime=${st} still live" >&2
+        return 1
+      fi
+    fi
+  done
+  return 0
+}
+
+assert_clean_server_exit() {
+  local code="$1"
+  if [[ "${code}" -ne 0 ]]; then
+    echo "server exit_code=${code} (expected 0 clean shutdown)" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Negative controls must invoke the SAME validators and observe failure.
 run_negative_controls() {
-  echo "==> negative controls (orphan detector + exit 42)"
+  echo "==> negative controls (shared validators must fail on decoy / exit 42)"
   local decoy st
-  sleep 300 &
+  # Argv must match production census filter (php worker).
+  php -r 'sleep(300);' &
   decoy=$!
+  export REARM_FI_RUN_ID="${RUN_ID}"
   st="$(proc_starttime "${decoy}" || true)"
   [[ -n "${st}" ]] || { kill -KILL "${decoy}" 2>/dev/null || true; fail_keep "negative control: could not read decoy starttime"; }
-  if [[ -e "/proc/${decoy}" ]]; then
-    cur="$(proc_starttime "${decoy}" || true)"
-    if [[ "${cur}" == "${st}" ]]; then
-      kill -KILL "${decoy}" 2>/dev/null || true
-      wait "${decoy}" 2>/dev/null || true
-      echo "ok: negative orphan detector would catch decoy pid=${decoy}"
-    else
-      kill -KILL "${decoy}" 2>/dev/null || true
-      fail_keep "negative control: decoy starttime mismatch before kill"
-    fi
-  else
-    fail_keep "negative control: decoy vanished unexpectedly"
+
+  local NEG_ORPHAN_WATCH=("${decoy}:${st}")
+  if assert_orphan_watch_clean NEG_ORPHAN_WATCH; then
+    kill -KILL "${decoy}" 2>/dev/null || true
+    fail_keep "negative control: assert_orphan_watch_clean passed with live decoy"
   fi
-  local ec=0
-  bash -c 'exit 42' || ec=$?
-  if [[ "${ec}" -eq 42 ]]; then
-    echo "ok: negative exit-code path observes 42"
-  else
-    fail_keep "negative control: expected exit 42, got ${ec}"
+  echo "ok: assert_orphan_watch_clean failed on live decoy (expected)"
+
+  if assert_clean_server_exit 42; then
+    kill -KILL "${decoy}" 2>/dev/null || true
+    fail_keep "negative control: assert_clean_server_exit accepted 42"
   fi
+  echo "ok: assert_clean_server_exit rejected 42 (expected)"
+
+  kill -KILL "${decoy}" 2>/dev/null || true
+  wait "${decoy}" 2>/dev/null || true
+  # After kill, same validator must pass.
+  if ! assert_orphan_watch_clean NEG_ORPHAN_WATCH; then
+    fail_keep "negative control: decoy still reported live after kill"
+  fi
+  echo "ok: negative controls exercise shared failure + cleanup paths"
 }
 
 run_negative_controls
@@ -376,13 +411,18 @@ for kid in "${direct_kids[@]+"${direct_kids[@]}"}"; do
     mapfile -t grand < <(pgrep -P "${kid}" 2>/dev/null || true)
     for g in "${grand[@]+"${grand[@]}"}"; do
       starttime="$(proc_starttime "${g}" || true)"
+      if [[ -z "${starttime}" ]]; then
+        echo "skip kill grandchild pid=${g}: missing starttime (fail-closed)" >&2
+        continue
+      fi
       ORPHAN_WATCH+=("${g}:${starttime}")
       if kill -9 "${g}" 2>/dev/null; then
         dead=0
         for _ in $(seq 1 20); do
           if [[ ! -e "/proc/${g}" ]]; then dead=1; break; fi
           cur="$(proc_starttime "${g}" || true)"
-          if [[ -n "${starttime}" && "${cur}" != "${starttime}" ]]; then dead=1; break; fi
+          # Missing cur read ≠ death (could be permission flicker); require explicit mismatch or gone.
+          if [[ -n "${cur}" && "${cur}" != "${starttime}" ]]; then dead=1; break; fi
           sleep 0.05
         done
         if [[ "${dead}" -eq 1 ]]; then
@@ -392,13 +432,17 @@ for kid in "${direct_kids[@]+"${direct_kids[@]}"}"; do
     done
   elif [[ "${role}" == "worker" ]]; then
     starttime="$(proc_starttime "${kid}" || true)"
+    if [[ -z "${starttime}" ]]; then
+      echo "skip kill worker pid=${kid}: missing starttime (fail-closed)" >&2
+      continue
+    fi
     ORPHAN_WATCH+=("${kid}:${starttime}")
     if kill -9 "${kid}" 2>/dev/null; then
       dead=0
       for _ in $(seq 1 20); do
         if [[ ! -e "/proc/${kid}" ]]; then dead=1; break; fi
         cur="$(proc_starttime "${kid}" || true)"
-        if [[ -n "${starttime}" && "${cur}" != "${starttime}" ]]; then dead=1; break; fi
+        if [[ -n "${cur}" && "${cur}" != "${starttime}" ]]; then dead=1; break; fi
         sleep 0.05
       done
       if [[ "${dead}" -eq 1 ]]; then
@@ -514,21 +558,13 @@ while kill -0 "${SERVER_PID}" 2>/dev/null; do
 done
 # Correct status capture (do not invert with `if ! wait`).
 wait "${SERVER_PID}" || exit_code=$?
-if [[ "${exit_code}" -ne 0 ]]; then
+if ! assert_clean_server_exit "${exit_code}"; then
   fail_keep "server exit_code=${exit_code} (expected 0 clean shutdown)"
 fi
 SERVER_PID=""
-# Orphan watch: recorded child identities must not still be live with same starttime.
-for id in "${ORPHAN_WATCH[@]+"${ORPHAN_WATCH[@]}"}"; do
-  pid="${id%%:*}"
-  st="${id#*:}"
-  if [[ -e "/proc/${pid}" ]]; then
-    cur="$(proc_starttime "${pid}" || true)"
-    if [[ -n "${st}" && "${cur}" == "${st}" ]]; then
-      fail_keep "orphan/surviving worker pid=${pid} starttime=${st} still live after server exit"
-    fi
-  fi
-done
+if ! assert_orphan_watch_clean ORPHAN_WATCH; then
+  fail_keep "orphan watch reported surviving worker after server exit"
+fi
 # Fail if rearm-server/php workers still carry this harness run-id (reparented orphans).
 # Ignore the soak shell itself (also exports REARM_FI_RUN_ID).
 if leftover="$(python3 - "${RUN_ID}" <<'PY'

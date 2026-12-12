@@ -484,7 +484,10 @@ impl PoolInner {
             return ApplyResult::OwnerMissing;
         }
         let mut worker = self.slots[id].lock().await;
-        if !outcome.allows_cold_fallback() {
+        // Unknown / DonorDeadUnresolved: quarantine only — no invented Empty.
+        // LocalReapRequired: must reach pidfd/Child reap (not gated on cold fallback).
+        // Remote proofs (AbortedReaped/NeverCreated): empty-slot clear or local reap.
+        if !outcome.allows_cold_fallback() && !outcome.requires_local_reap() {
             if worker.start_generation != gen {
                 return ApplyResult::StaleGeneration;
             }

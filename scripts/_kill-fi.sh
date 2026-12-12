@@ -1,47 +1,67 @@
 #!/usr/bin/env bash
 # Scoped cleanup for FI scripts — never global pkill -f rearm-server.
-# Identity: PID file + run-id file + exe/cmdline match (rejects PID reuse).
+# Fail-closed: require .pid + .runid (+ optional .identity). Missing run-id → skip kill.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_DIR="${REARM_FI_STATE_DIR:-/tmp/rearm-fi-state}"
 BIN_HINT="${ROOT}/target/debug/rearm-server"
+KEEP_META="${REARM_FI_KEEP_META:-0}"
 if [[ -d "${STATE_DIR}" ]]; then
   for f in "${STATE_DIR}"/*.pid; do
     [[ -f "${f}" ]] || continue
     base="${f%.pid}"
     pid="$(cat "${f}" 2>/dev/null || true)"
     run_id="$(cat "${base}.runid" 2>/dev/null || true)"
-    [[ -n "${pid}" ]] || { rm -f "${f}" "${base}.runid" "${base}.identity"; continue; }
+    identity="$(cat "${base}.identity" 2>/dev/null || true)"
+    if [[ -z "${pid}" ]]; then
+      echo "skip ${f}: empty pid" >&2
+      continue
+    fi
+    if [[ -z "${run_id}" ]]; then
+      echo "FAIL-CLOSED skip kill pid=${pid}: missing ${base}.runid" >&2
+      if [[ "${KEEP_META}" != "1" ]]; then
+        # Keep evidence of unsafe metadata rather than deleting quietly.
+        echo "unsafe_pid_without_runid ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+      fi
+      continue
+    fi
+    if [[ -n "${identity}" ]]; then
+      id_pid="${identity%% *}"
+      id_run="${identity#* }"
+      if [[ "${id_pid}" != "${pid}" || "${id_run}" != "${run_id}" ]]; then
+        echo "FAIL-CLOSED skip kill: identity mismatch file=${identity} pid=${pid} run=${run_id}" >&2
+        echo "identity_mismatch ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+        continue
+      fi
+    fi
     if [[ ! -e "/proc/${pid}" ]]; then
       rm -f "${f}" "${base}.runid" "${base}.identity"
       continue
     fi
     exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
     cmd="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
-    env_ok=1
-    if [[ -n "${run_id}" ]]; then
-      if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -qx "REARM_FI_RUN_ID=${run_id}"; then
-        env_ok=0
-      fi
+    if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -qx "REARM_FI_RUN_ID=${run_id}"; then
+      echo "FAIL-CLOSED skip kill pid=${pid}: run-id not in environ" >&2
+      echo "runid_environ_miss ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
+      continue
     fi
-    if { [[ "${exe}" == "${BIN_HINT}" ]] || [[ "${cmd}" == *"${BIN_HINT}"* ]]; } && [[ "${env_ok}" -eq 1 ]]; then
-      kill -TERM "${pid}" 2>/dev/null || true
-      for _ in $(seq 1 20); do
-        [[ -e "/proc/${pid}" ]] || break
-        sleep 0.1
-      done
-      if [[ -e "/proc/${pid}" ]]; then
-        # Re-validate identity before SIGKILL (PID reuse window).
-        exe2="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
-        env_ok2=1
-        if [[ -n "${run_id}" ]]; then
-          if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -qx "REARM_FI_RUN_ID=${run_id}"; then
-            env_ok2=0
-          fi
-        fi
-        if { [[ "${exe2}" == "${BIN_HINT}" ]] || [[ "${exe2}" == *rearm-server ]]; } && [[ "${env_ok2}" -eq 1 ]]; then
-          kill -KILL "${pid}" 2>/dev/null || true
-        fi
+    if [[ "${exe}" != "${BIN_HINT}" ]] && [[ "${cmd}" != *"${BIN_HINT}"* ]]; then
+      echo "FAIL-CLOSED skip kill pid=${pid}: exe/cmdline mismatch" >&2
+      echo "exe_mismatch ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+      continue
+    fi
+    kill -TERM "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      [[ -e "/proc/${pid}" ]] || break
+      sleep 0.1
+    done
+    if [[ -e "/proc/${pid}" ]]; then
+      exe2="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+      if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -qx "REARM_FI_RUN_ID=${run_id}"; then
+        echo "FAIL-CLOSED skip SIGKILL pid=${pid}: run-id lost (possible reuse)" >&2
+        echo "runid_lost_before_kill ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+      elif [[ "${exe2}" == "${BIN_HINT}" ]] || [[ "${exe2}" == *rearm-server ]]; then
+        kill -KILL "${pid}" 2>/dev/null || true
       fi
     fi
     rm -f "${f}" "${base}.runid" "${base}.identity"
