@@ -189,7 +189,18 @@ final class Worker
                     continue;
                 }
 
-                stream_set_blocking($connection, true);
+                if ($isDonor) {
+                    // Nonblocking is required so select/deadline framing cannot hang the reaper.
+                    if (! @stream_set_blocking($connection, false)) {
+                        fwrite(STDERR, "[rearm-worker] donor stream_set_blocking(false) failed\n");
+                        fclose($connection);
+                        $this->drainReaper();
+
+                        continue;
+                    }
+                } else {
+                    stream_set_blocking($connection, true);
+                }
                 stream_set_timeout($connection, PHP_INT_MAX);
                 stream_set_write_buffer($connection, 0);
 
@@ -714,7 +725,13 @@ final class Worker
             }
 
             $this->drainReaper();
-            $response = $this->dispatchRequest($payload, $server, $connection, $handler);
+            try {
+                $response = $this->dispatchDonorRequest($payload, $server, $connection);
+            } catch (Throwable $e) {
+                fwrite(STDERR, '[rearm-worker] donor dispatch error: '.$e->getMessage()."\n");
+                $this->drainReaper();
+                break;
+            }
             if ($response === null) {
                 return;
             }
@@ -734,6 +751,56 @@ final class Worker
             }
             $this->drainReaper();
         }
+    }
+
+    /**
+     * Donor control plane only — never run the app handler on the shared donor loop.
+     *
+     * @param  resource  $server
+     * @param  resource  $connection
+     * @return array{status: int, headers: array<string, string>, body: string}|null
+     */
+    private function dispatchDonorRequest(string $payload, $server, $connection): ?array
+    {
+        if ($payload === '') {
+            return [
+                'status' => 400,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode(['ok' => false, 'error' => 'empty frame'], JSON_THROW_ON_ERROR),
+            ];
+        }
+        $request = $this->protocol->decodeRequest($payload);
+        $control = $request['control'] ?? null;
+        if (! is_string($control) || $control === '') {
+            return [
+                'status' => 400,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode(['ok' => false, 'error' => 'donor requires control action'], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        return match ($control) {
+            'shutdown' => $this->dispatchRequest($payload, $server, $connection, static fn () => [
+                'status' => 404,
+                'headers' => ['content-type' => 'text/plain'],
+                'body' => 'no handler',
+            ]),
+            'hello', 'fork', 'fork-pin', 'fork-abort', 'fork-ack', 'fork-status', 'fork-forget' => $this->dispatchRequest(
+                $payload,
+                $server,
+                $connection,
+                static fn () => [
+                    'status' => 404,
+                    'headers' => ['content-type' => 'text/plain'],
+                    'body' => 'no handler',
+                ],
+            ),
+            default => [
+                'status' => 400,
+                'headers' => ['content-type' => 'application/json'],
+                'body' => json_encode(['ok' => false, 'error' => "unknown donor control: {$control}"], JSON_THROW_ON_ERROR),
+            ],
+        };
     }
 
     /**
@@ -1017,26 +1084,35 @@ final class Worker
             return null;
         }
 
-        // Parent: refuse register if PID collides with active/lost bookkeeping.
+        // Parent: PID collision with existing ledger — child exists; never fake NeverCreated.
         if (isset($this->pendingPidIndex[$pid])
             || isset($this->committedChildPids[$pid])
             || ! empty($this->identityLostPids[$pid])
         ) {
-            @posix_kill($pid, SIGKILL);
-            @pcntl_waitpid($pid, $status, 0);
-            $this->restoreSigmask($oldMask);
-            $this->rememberForkTombstone($opId, 'never_created', null, true);
+            $this->markDonorDegraded('fork pid collided with donor child ledger');
+            // Own the new child under this op so Abort/recovery can finish it; do not
+            // overwrite the colliding index entry belonging to another op.
+            $this->pendingForks[$opId] = $pid;
+            $this->pendingIdentityPinned[$opId] = true;
+            $this->markIdentityLost($opId, $pid);
+            if (! $this->restoreSigmask($oldMask)) {
+                $this->markDonorDegraded('mask restore failed after collision fork');
+            }
+            fwrite(STDERR, "[rearm-worker] donor fork collision op={$opId} pid={$pid}; unknown\n");
 
             return [
                 'status' => 200,
                 'headers' => ['content-type' => 'application/json'],
                 'body' => json_encode([
-                    'ok' => true,
+                    'ok' => false,
                     'error' => 'fork pid collided with donor child ledger',
                     'operation_id' => $opId,
-                    'outcome' => 'never_created',
+                    'outcome' => 'unknown',
                     'epoch' => $this->donorEpoch,
-                    'reaped' => true,
+                    'pid' => $pid,
+                    'reaped' => false,
+                    'degraded' => true,
+                    'admit_forks' => false,
                 ], JSON_THROW_ON_ERROR),
             ];
         }

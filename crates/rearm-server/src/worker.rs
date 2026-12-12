@@ -380,6 +380,19 @@ impl Worker {
         self.quarantined = false;
     }
 
+    /// Supervisor handoff: drop resolving/quarantine after remote terminal proof so
+    /// [`force_kill_and_reap`] can finish local Empty without refusing unresolved fork.
+    pub fn clear_resolving_after_remote_terminal(&mut self, expected_op: &str) -> bool {
+        if self.fork_op.as_deref() != Some(expected_op) {
+            return false;
+        }
+        self.fork_resolving = false;
+        self.fork_op = None;
+        self.quarantined = false;
+        self.stream = None;
+        true
+    }
+
     /// Abort incomplete — keep quarantine so nothing reuses the slot blindly.
     pub fn quarantine_failed_attach(&mut self, op: Option<&str>) {
         self.stream = None;

@@ -263,8 +263,10 @@ final class Protocol
         callable $onTick,
         int $absoluteDeadlineNs,
     ): ?string {
+        $selectFailStreak = 0;
         while (true) {
-            if (hrtime(true) >= $absoluteDeadlineNs) {
+            $now = hrtime(true);
+            if ($now >= $absoluteDeadlineNs) {
                 throw new RuntimeException('Timed out waiting for protocol frame data.');
             }
             $read = [$stream];
@@ -273,24 +275,31 @@ final class Protocol
             if (! is_resource($stream)) {
                 throw new RuntimeException('Protocol stream is not a resource.');
             }
-            $n = @stream_select($read, $write, $except, 0, $idleSelectUs);
+            $remainUs = (int) max(1, min($idleSelectUs, intdiv($absoluteDeadlineNs - $now, 1_000)));
+            $n = @stream_select($read, $write, $except, 0, $remainUs);
             if ($n === false) {
                 $onTick();
                 $meta = @stream_get_meta_data($stream);
                 if (! empty($meta['eof']) || ! is_resource($stream)) {
                     throw new RuntimeException('Fatal stream_select failure on protocol read.');
                 }
-                // Transient select failure: brief pause then retry until absolute deadline.
+                // Bounded transient retries — permanent select errors must not spin 30s.
+                $selectFailStreak++;
+                if ($selectFailStreak >= 8) {
+                    throw new RuntimeException('Repeated stream_select failures on protocol read.');
+                }
                 usleep(1_000);
                 continue;
             }
+            $selectFailStreak = 0;
             if ($n === 0 || $read === []) {
                 $onTick();
 
                 return null;
             }
 
-            $chunk = @fread($stream, $max);
+            // Cap fread size; nonblocking stream returns partial without hanging.
+            $chunk = @fread($stream, min($max, 16384));
             if ($chunk === false) {
                 throw new RuntimeException('Socket read failed while reading protocol frame.');
             }
@@ -309,34 +318,16 @@ final class Protocol
     }
 
     /**
-     * Write a pre-framed buffer (already includes length prefix) to a stream.
+     * Blocking write for regular workers (no donor reaper ticks).
      *
      * @param  resource  $stream
      */
     public function writeFrame($stream, string $framed): void
     {
-        $this->writeFrameUntil($stream, $framed, hrtime(true) + 5_000_000_000, static function (): void {});
-    }
-
-    /**
-     * Donor control path: write with select + reaper ticks + absolute deadline.
-     *
-     * @param  resource  $stream
-     * @param  callable(): void  $onTick
-     */
-    public function writeFrameUntil($stream, string $framed, int $absoluteDeadlineNs, callable $onTick): void
-    {
         $written = 0;
         $length = strlen($framed);
 
         while ($written < $length) {
-            if (hrtime(true) >= $absoluteDeadlineNs) {
-                throw new RuntimeException('Timed out writing protocol frame to socket.');
-            }
-            if (! is_resource($stream)) {
-                throw new RuntimeException('Protocol stream is not a resource.');
-            }
-
             $chunk = $written === 0 ? $framed : substr($framed, $written);
             $n = @fwrite($stream, $chunk);
 
@@ -352,19 +343,75 @@ final class Protocol
                 $read = null;
                 $write = [$stream];
                 $except = null;
-                $selected = @stream_select($read, $write, $except, 0, 200_000);
-                $onTick();
-                if ($selected === false) {
-                    if (! is_resource($stream) || ! empty(stream_get_meta_data($stream)['eof'])) {
-                        throw new RuntimeException('Fatal stream_select failure on protocol write.');
-                    }
-                    usleep(1_000);
-                    continue;
-                }
-                if ($selected === 0 || $write === []) {
-                    continue;
+                $selected = @stream_select($read, $write, $except, 5);
+                if ($selected === false || $selected === 0 || $write === []) {
+                    throw new RuntimeException('Failed writing protocol frame to socket (peer not reading).');
                 }
 
+                continue;
+            }
+
+            $written += $n;
+        }
+    }
+
+    /**
+     * Donor control path: nonblocking write with select + reaper ticks + absolute deadline.
+     *
+     * @param  resource  $stream
+     * @param  callable(): void  $onTick
+     */
+    public function writeFrameUntil($stream, string $framed, int $absoluteDeadlineNs, callable $onTick): void
+    {
+        $written = 0;
+        $length = strlen($framed);
+        $selectFailStreak = 0;
+
+        while ($written < $length) {
+            $now = hrtime(true);
+            if ($now >= $absoluteDeadlineNs) {
+                throw new RuntimeException('Timed out writing protocol frame to socket.');
+            }
+            if (! is_resource($stream)) {
+                throw new RuntimeException('Protocol stream is not a resource.');
+            }
+
+            // Poll writability with a timeout capped by the remaining deadline.
+            $remainUs = (int) max(1, min(200_000, intdiv($absoluteDeadlineNs - $now, 1_000)));
+            $read = null;
+            $write = [$stream];
+            $except = null;
+            $selected = @stream_select($read, $write, $except, 0, $remainUs);
+            $onTick();
+            if ($selected === false) {
+                if (! is_resource($stream) || ! empty(stream_get_meta_data($stream)['eof'])) {
+                    throw new RuntimeException('Fatal stream_select failure on protocol write.');
+                }
+                $selectFailStreak++;
+                if ($selectFailStreak >= 8) {
+                    throw new RuntimeException('Repeated stream_select failures on protocol write.');
+                }
+                usleep(1_000);
+                continue;
+            }
+            $selectFailStreak = 0;
+            if ($selected === 0 || $write === []) {
+                continue;
+            }
+
+            // Bounded chunk so a large fwrite cannot block a nonblocking stream forever.
+            $want = min(16384, $length - $written);
+            $chunk = substr($framed, $written, $want);
+            $n = @fwrite($stream, $chunk);
+
+            if ($n === false) {
+                throw new RuntimeException('Socket write failed while writing protocol frame.');
+            }
+            if ($n === 0) {
+                $meta = stream_get_meta_data($stream);
+                if (! empty($meta['eof'])) {
+                    throw new RuntimeException('Socket closed while writing protocol frame.');
+                }
                 continue;
             }
 

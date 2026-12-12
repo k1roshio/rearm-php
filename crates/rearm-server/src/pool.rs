@@ -464,6 +464,73 @@ impl PoolInner {
         }
     }
 
+    /// Deliver a supervisor terminal fork proof to this pool's matching slot.
+    /// Returns true only when slot_key/gen/op tokens match and local ownership updated.
+    async fn apply_abandoned_fork(
+        self: &Arc<Self>,
+        slot_key: &str,
+        gen: u64,
+        op: &str,
+        outcome: crate::donor::ForkOutcome,
+    ) -> bool {
+        let expected = format!("{}:", self.name);
+        let Some(id_str) = slot_key.strip_prefix(&expected) else {
+            return false;
+        };
+        let Ok(id) = id_str.parse::<usize>() else {
+            return false;
+        };
+        if id >= self.slots.len() {
+            return false;
+        }
+        let mut worker = self.slots[id].lock().await;
+        if worker.start_generation != gen {
+            return false;
+        }
+        if worker.fork_op() != Some(op) {
+            return false;
+        }
+        if outcome.allows_cold_fallback() {
+            // Donor Abort already proved remote reap. Drop resolving so local kill
+            // can finish Empty; then reap any leftover registration/Child.
+            if !worker.clear_resolving_after_remote_terminal(op) {
+                return false;
+            }
+            // After dropping resolving/quarantine, owns_process ⇒ Child/registry/forked_pid.
+            if worker.owns_process() {
+                if let Err(err) = worker.force_kill_and_reap().await {
+                    warn!(
+                        pool = %self.name,
+                        worker = id,
+                        %op,
+                        %err,
+                        "abandoned fork terminal but local kill incomplete"
+                    );
+                    worker.quarantine_failed_attach(Some(op));
+                    self.apply_worker_outcome(id, &worker);
+                    self.signal_wake();
+                    return false;
+                }
+            }
+            worker.clear_failed_attach();
+            self.apply_worker_outcome(id, &worker);
+            self.signal_wake();
+            info!(
+                pool = %self.name,
+                worker = id,
+                %op,
+                ?outcome,
+                "abandoned fork proof applied; slot ownership cleared"
+            );
+            true
+        } else {
+            // Unknown/Committed via abort path: keep quarantine, proof not capacity-restoring.
+            worker.quarantine_failed_attach(Some(op));
+            self.apply_worker_outcome(id, &worker);
+            false
+        }
+    }
+
     /// Publish Ready only when the spawn gate still allows scheduling.
     /// Enqueues into free; caller must `handoff_or_park` exactly once.
     /// Gate is re-checked under the sched lock to close the drain race.
@@ -1606,6 +1673,9 @@ impl PoolSet {
         let paths = config.long_paths_list();
         if paths.is_empty() {
             let short = WorkerPool::start(config, donor.clone()).await?;
+            if let Some(ref d) = donor {
+                Self::register_donor_applier(d, &short);
+            }
             info!(
                 fork_scale = donor.is_some(),
                 "pool mode: single (REARM_LONG_PATHS empty)"
@@ -1634,6 +1704,10 @@ impl PoolSet {
             donor.clone(),
         )
         .await?;
+        if let Some(ref d) = donor {
+            Self::register_donor_applier(d, &short);
+            Self::register_donor_applier(d, &long);
+        }
         info!(
             long_paths = ?paths,
             long_min = config.long_workers_min(),
@@ -1647,6 +1721,18 @@ impl PoolSet {
             long_paths: Arc::new(paths),
             donor,
         })
+    }
+
+    fn register_donor_applier(donor: &DonorHandle, pool: &WorkerPool) {
+        let inner = Arc::clone(&pool.inner);
+        donor.register_outcome_applier(Arc::new(move |slot_key, gen, op, outcome| {
+            let inner = Arc::clone(&inner);
+            Box::pin(async move {
+                inner
+                    .apply_abandoned_fork(&slot_key, gen, &op, outcome)
+                    .await
+            })
+        }));
     }
 
     /// True when the *target* pool for `path` has a full waiter queue.
