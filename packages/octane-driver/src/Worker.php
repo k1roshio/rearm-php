@@ -105,11 +105,20 @@ final class Worker
     /** After mask restore failure / fatal reaper error — no new FORK until restart. */
     private bool $donorDegraded = false;
 
+    /**
+     * Separate from {@see $sigmaskCapable}: recovery (PIN/Abort) may still block SIGCHLD
+     * even when new FORK admission is closed.
+     */
+    private bool $admitNewForks = true;
+
     /** SIGCHLD delivered; reaper runs only from the event loop (not the async callback). */
     private bool $reapNeeded = false;
 
     /** Non-reentrant reaper guard. */
     private bool $reaping = false;
+
+    /** Monotonic last forced reaper sweep (ns) for idle children without a new signal. */
+    private int $lastReaperSweepNs = 0;
 
     public function __construct(
         private readonly string $appRoot,
@@ -153,14 +162,16 @@ final class Worker
 
         try {
             while (! $this->shouldStop) {
-                $connection = @stream_socket_accept($server, -1);
+                // Bounded accept so idle donor still drains SIGCHLD / known children.
+                $connection = @stream_socket_accept($server, 0.2);
+                $this->drainReaper();
                 if ($connection === false) {
                     continue;
                 }
 
                 stream_set_blocking($connection, true);
-                // Keep-alive UDS: do not idle-timeout the Rust connection (default
-                // socket timeout closes it and triggers Broken-pipe worker restarts).
+                // Keep-alive UDS: do not idle-timeout the Rust connection via stream
+                // timeout (that aborts framing). Use stream_select in serveConnection.
                 stream_set_timeout($connection, PHP_INT_MAX);
                 stream_set_write_buffer($connection, 0);
 
@@ -170,6 +181,7 @@ final class Worker
                     if (is_resource($connection)) {
                         fclose($connection);
                     }
+                    $this->drainReaper();
                 }
             }
         } finally {
@@ -378,20 +390,42 @@ final class Worker
         return 'error';
     }
 
+    private function hasKnownChildren(): bool
+    {
+        return $this->pendingForks !== [] || $this->committedChildPids !== [];
+    }
+
     /**
      * Drain deferred SIGCHLD work from the accept/request loop (single owner).
+     * Also periodically scans known children so idle donors reap without a new RPC.
      */
     private function drainReaper(): void
     {
         if ($this->reaping || ! function_exists('pcntl_waitpid')) {
             return;
         }
+        $now = hrtime(true);
+        $periodic = $this->hasKnownChildren()
+            && ($this->lastReaperSweepNs === 0 || ($now - $this->lastReaperSweepNs) >= 200_000_000);
+
+        if (! $this->reapNeeded && ! $periodic) {
+            return;
+        }
+
         $this->reaping = true;
         try {
             $guard = 0;
-            while ($this->reapNeeded && $guard < 64) {
+            // Always perform at least one sweep when flagged or due periodically.
+            $need = true;
+            while ($need && $guard < 64) {
                 $this->reapNeeded = false;
-                $this->reapDonorChildren();
+                $sawInterrupted = $this->reapDonorChildren();
+                $this->lastReaperSweepNs = hrtime(true);
+                if ($sawInterrupted) {
+                    // EINTR: re-arm immediately; do not wait for another SIGCHLD.
+                    $this->reapNeeded = true;
+                }
+                $need = $this->reapNeeded;
                 $guard++;
             }
         } finally {
@@ -402,8 +436,9 @@ final class Worker
     private function markDonorDegraded(string $reason): void
     {
         $this->donorDegraded = true;
-        $this->sigmaskCapable = false;
-        fwrite(STDERR, "[rearm-worker] donor degraded: {$reason}\n");
+        $this->admitNewForks = false;
+        // Keep sigmaskCapable for recovery PIN/Abort critical sections.
+        fwrite(STDERR, "[rearm-worker] donor degraded (no new forks): {$reason}\n");
     }
 
     /**
@@ -421,13 +456,16 @@ final class Worker
     /**
      * Target-specific reap for every non-pinned child (pending + committed).
      * Safe while other ops remain identity-pinned (never waitpid(-1) then).
+     *
+     * @return bool true if any waitpid returned interrupted (EINTR)
      */
-    private function reapUnpinnedChildren(): void
+    private function reapUnpinnedChildren(): bool
     {
         if (! function_exists('pcntl_waitpid')) {
-            return;
+            return false;
         }
 
+        $interrupted = false;
         foreach ($this->pendingForks as $opId => $pid) {
             if (! empty($this->pendingIdentityPinned[$opId])) {
                 continue;
@@ -438,8 +476,10 @@ final class Worker
             $wait = $this->tryWaitPid($pid);
             if ($wait === 'reaped') {
                 $this->markPendingReaped($opId, $pid);
+            } elseif ($wait === 'interrupted') {
+                $interrupted = true;
             }
-            // interrupted: leave for next drain; no_child/error: do not invent reaped.
+            // no_child/error: do not invent reaped.
         }
 
         foreach (array_keys($this->committedChildPids) as $pid) {
@@ -447,31 +487,44 @@ final class Worker
             if ($wait === 'reaped') {
                 unset($this->committedChildPids[$pid]);
                 fwrite(STDERR, "[rearm-worker] donor reaped committed child pid={$pid}\n");
+            } elseif ($wait === 'interrupted') {
+                $interrupted = true;
             }
         }
+
+        return $interrupted;
     }
 
     /**
      * Full sweep: unpinned targets always; waitpid(-1) only when no pins remain.
+     *
+     * @return bool true if EINTR observed (caller should re-arm reapNeeded)
      */
-    private function reapDonorChildren(): void
+    private function reapDonorChildren(): bool
     {
         if (! function_exists('pcntl_waitpid')) {
-            return;
+            return false;
         }
 
         // Always keep committed / unpinned pending drained — a hung pin must not
         // leave other workers as zombies.
-        $this->reapUnpinnedChildren();
+        $interrupted = $this->reapUnpinnedChildren();
 
         if ($this->hasPinnedPending()) {
-            return;
+            return $interrupted;
         }
 
         while (true) {
             $status = 0;
             $pid = @pcntl_waitpid(-1, $status, WNOHANG);
-            if ($pid === 0 || $pid === -1) {
+            if ($pid === 0) {
+                break;
+            }
+            if ($pid === -1) {
+                $errno = function_exists('pcntl_get_last_error') ? pcntl_get_last_error() : 0;
+                if ($errno === 4) {
+                    $interrupted = true;
+                }
                 break;
             }
             $opId = $this->pendingPidIndex[$pid] ?? null;
@@ -482,6 +535,8 @@ final class Worker
                 fwrite(STDERR, "[rearm-worker] donor reaped committed/other child pid={$pid}\n");
             }
         }
+
+        return $interrupted;
     }
 
     private function isDonorProcess(): bool
@@ -539,9 +594,25 @@ final class Worker
         while (! $this->shouldStop) {
             $this->drainReaper();
 
+            // Wait for readable data with a short timeout so idle keep-alive still
+            // runs the reaper without aborting MessagePack framing mid-frame.
+            $read = [$connection];
+            $write = null;
+            $except = null;
+            $n = @stream_select($read, $write, $except, 0, 200_000);
+            if ($n === false) {
+                $this->drainReaper();
+                continue;
+            }
+            if ($n === 0) {
+                $this->drainReaper();
+                continue;
+            }
+
             try {
                 $payload = $this->protocol->readFrame($connection);
             } catch (Throwable) {
+                $this->drainReaper();
                 break;
             }
 
@@ -689,8 +760,8 @@ final class Worker
             }
         }
 
-        // Degraded donor never forks again (no silent re-probe after restore failure).
-        if ($this->donorDegraded || ! $this->sigmaskCapable) {
+        // Degraded / closed admission: never create new children (recovery still allowed).
+        if (! $this->admitNewForks || $this->donorDegraded || ! $this->sigmaskCapable) {
             $this->rememberForkTombstone($opId, 'never_created', null, true);
 
             return [
@@ -698,7 +769,7 @@ final class Worker
                 'headers' => ['content-type' => 'application/json'],
                 'body' => json_encode([
                     'ok' => true,
-                    'error' => $this->donorDegraded
+                    'error' => (! $this->admitNewForks || $this->donorDegraded)
                         ? 'donor degraded; refusing fork'
                         : 'pcntl_sigprocmask unavailable; refusing fork',
                     'operation_id' => $opId,
@@ -754,6 +825,17 @@ final class Worker
             if (function_exists('pcntl_sigprocmask')) {
                 @pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
             }
+            // Drop donor reaper metadata — worker must not act as donor reaper.
+            $this->pendingForks = [];
+            $this->pendingPidIndex = [];
+            $this->pendingIdentityPinned = [];
+            $this->pendingAlreadyReaped = [];
+            $this->committedChildPids = [];
+            $this->forkTombstones = [];
+            $this->reapNeeded = false;
+            $this->reaping = false;
+            $this->admitNewForks = false;
+            $this->donorDegraded = false;
             // Child: hard-drop donor FDs, rebind identity, listen on $sock.
             try {
                 fwrite(STDERR, '[rearm-worker] child enter pid='.getmypid()." sock={$sock} op={$opId}\n");
@@ -835,6 +917,11 @@ final class Worker
      */
     private function handleHelloControl(): array
     {
+        $pinReady = $this->sigmaskCapable
+            && function_exists('pcntl_fork')
+            && function_exists('pcntl_waitpid')
+            && function_exists('posix_kill');
+
         return [
             'status' => 200,
             'headers' => ['content-type' => 'application/json'],
@@ -843,8 +930,9 @@ final class Worker
                 'outcome' => 'hello',
                 'epoch' => $this->donorEpoch,
                 'protocol_version' => 1,
-                'identity_pin' => true,
-                'sigmask' => $this->sigmaskCapable && ! $this->donorDegraded,
+                'identity_pin' => $pinReady,
+                'sigmask' => $this->sigmaskCapable,
+                'admit_forks' => $this->admitNewForks && ! $this->donorDegraded && $pinReady,
                 'degraded' => $this->donorDegraded,
             ], JSON_THROW_ON_ERROR),
         ];
@@ -1091,6 +1179,10 @@ final class Worker
                         }
                     }
                     $this->reapUnpinnedChildren();
+                    // Sweep may have reaped this op — sync local flag from the table.
+                    if (! $reaped && ! empty($this->pendingAlreadyReaped[$opId])) {
+                        $reaped = true;
+                    }
                 } finally {
                     if (! $this->restoreSigmask($oldMask)) {
                         $this->markDonorDegraded('mask restore failed after abort');
@@ -1100,7 +1192,7 @@ final class Worker
                     $this->clearPendingOp($opId);
                     $this->rememberForkTombstone($opId, 'aborted_reaped', $pid, true);
                     $outcome = 'aborted_reaped';
-                } elseif ($identityLost || $this->donorDegraded) {
+                } elseif ($identityLost) {
                     $outcome = 'unknown';
                 } else {
                     $outcome = 'pending';

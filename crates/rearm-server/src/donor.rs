@@ -254,10 +254,14 @@ impl DonorHandle {
             donor_epoch: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(StdMutex::new(HashMap::new())),
         };
-        handle
-            .negotiate_hello()
-            .await
-            .context("donor HELLO epoch negotiation")?;
+        if let Err(err) = handle.negotiate_hello().await {
+            // Startup transaction: HELLO failure must not leave an orphan donor.
+            let mut donor = handle.inner.lock().await;
+            let _ = donor.shutdown().await;
+            drop(donor);
+            handle.effective.store(false, Ordering::Relaxed);
+            return Err(err).context("donor HELLO epoch negotiation");
+        }
         {
             let donor = handle.inner.lock().await;
             info!(
@@ -301,6 +305,10 @@ impl DonorHandle {
             degraded: bool,
             #[serde(default)]
             identity_pin: Option<bool>,
+            #[serde(default)]
+            sigmask: Option<bool>,
+            #[serde(default)]
+            admit_forks: Option<bool>,
         }
         let body: HelloBody =
             serde_json::from_slice(&response.body).context("parse donor HELLO")?;
@@ -315,6 +323,12 @@ impl DonorHandle {
         }
         if body.identity_pin != Some(true) {
             return Err(anyhow!("donor HELLO missing identity_pin capability"));
+        }
+        if body.sigmask != Some(true) {
+            return Err(anyhow!("donor HELLO missing sigmask capability"));
+        }
+        if body.admit_forks != Some(true) {
+            return Err(anyhow!("donor HELLO refuse admit_forks"));
         }
         let epoch = body
             .epoch
@@ -350,13 +364,16 @@ impl DonorHandle {
         }
     }
 
-    /// Envelope: op + non-zero epoch matching the negotiated session.
+    /// Envelope: op + non-zero epoch matching the already-negotiated HELLO session.
     fn validate_fork_envelope(
         &self,
         expected_op: &str,
         operation_id: Option<&str>,
         epoch: Option<u64>,
     ) -> Result<u64, anyhow::Error> {
+        let Some(session) = self.session_epoch() else {
+            return Err(anyhow!("fork envelope: donor session unnegotiated"));
+        };
         match operation_id {
             Some(op) if op == expected_op => {}
             _ => return Err(anyhow!("fork envelope: missing/mismatched operation_id")),
@@ -364,8 +381,28 @@ impl DonorHandle {
         let epoch = epoch
             .filter(|&e| e != 0)
             .ok_or_else(|| anyhow!("fork envelope: missing/zero epoch"))?;
-        self.accept_epoch(epoch)?;
+        if epoch != session {
+            return Err(anyhow!(
+                "fork envelope: epoch mismatch wire={epoch} session={session}"
+            ));
+        }
         Ok(epoch)
+    }
+
+    /// Apply finish; on StaleCompletion force Unknown (never cold fallback).
+    fn finish_propagating(
+        &self,
+        target: &mut Worker,
+        operation_id: &str,
+        outcome: ForkOutcome,
+    ) -> ForkOutcome {
+        match self.finish_op(target, operation_id, outcome) {
+            Ok(()) => outcome,
+            Err(err) => {
+                warn!(%operation_id, ?outcome, %err, "finish_op StaleCompletion");
+                ForkOutcome::Unknown
+            }
+        }
     }
 
     pub fn is_effective(&self) -> bool {
@@ -444,7 +481,12 @@ impl DonorHandle {
 
         if let Err(err) = target.cleanup_sock().await {
             // NeverSent: FORK frame was not transmitted — no remote Abort of unknown op.
-            let _ = self.finish_op(target, &operation_id, ForkOutcome::NeverCreated);
+            if let Err(finish_err) = self.finish_never_sent(target, &operation_id) {
+                return Err(ForkError::new(
+                    ForkOutcome::Unknown,
+                    finish_err.context(err.context("cleanup_sock before fork (NeverSent)")),
+                ));
+            }
             return Err(ForkError::new(
                 ForkOutcome::NeverCreated,
                 err.context("cleanup_sock before fork (NeverSent)"),
@@ -487,7 +529,7 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(ForkOutcome::Unknown);
-                    let _ = self.finish_op(target, &operation_id, outcome);
+                    let outcome = self.finish_propagating(target, &operation_id, outcome);
                     return Err(ForkError::new(
                         if outcome.allows_cold_fallback() {
                             outcome
@@ -504,7 +546,7 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(ForkOutcome::Unknown);
-                    let _ = self.finish_op(target, &operation_id, outcome);
+                    let outcome = self.finish_propagating(target, &operation_id, outcome);
                     return Err(ForkError::new(
                         outcome,
                         anyhow!("donor fork timed out after 10s (op={operation_id})"),
@@ -519,7 +561,7 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let _ = self.finish_op(target, &operation_id, outcome);
+            let outcome = self.finish_propagating(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -537,25 +579,13 @@ impl DonorHandle {
                     .abort_until_terminal(&operation_id)
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
-                let _ = self.finish_op(target, &operation_id, outcome);
+                let outcome = self.finish_propagating(target, &operation_id, outcome);
                 return Err(ForkError::new(
                     outcome,
                     anyhow!(err).context("parse donor fork JSON body"),
                 ));
             }
         };
-
-        if parsed.operation_id.as_deref() != Some(operation_id.as_str()) {
-            let outcome = self
-                .abort_until_terminal(&operation_id)
-                .await
-                .unwrap_or(ForkOutcome::Unknown);
-            let _ = self.finish_op(target, &operation_id, outcome);
-            return Err(ForkError::new(
-                ForkOutcome::Unknown,
-                anyhow!("donor fork missing/mismatched operation_id"),
-            ));
-        }
 
         // Envelope before any outcome trust (including NeverCreated / tombstone).
         if let Err(err) = self.validate_fork_envelope(
@@ -567,9 +597,9 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let _ = self.finish_op(target, &operation_id, outcome);
+            let outcome = self.finish_propagating(target, &operation_id, outcome);
             return Err(ForkError::new(
-                ForkOutcome::Unknown,
+                outcome,
                 err.context("fork envelope rejected"),
             ));
         }
@@ -586,7 +616,7 @@ impl DonorHandle {
                 Some(other) => other,
                 None => ForkOutcome::Unknown,
             };
-            let _ = self.finish_op(target, &operation_id, php_out);
+            let php_out = self.finish_propagating(target, &operation_id, php_out);
             return Err(ForkError::new(
                 if php_out.allows_cold_fallback() {
                     php_out
@@ -603,7 +633,7 @@ impl DonorHandle {
             } else {
                 ForkOutcome::Unknown
             };
-            let _ = self.finish_op(target, &operation_id, outcome);
+            let outcome = self.finish_propagating(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -627,7 +657,7 @@ impl DonorHandle {
                     .await
                     .unwrap_or(ForkOutcome::Unknown)
             };
-            let _ = self.finish_op(target, &operation_id, outcome);
+            let outcome = self.finish_propagating(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!(
@@ -642,9 +672,9 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let _ = self.finish_op(target, &operation_id, outcome);
+            let outcome = self.finish_propagating(target, &operation_id, outcome);
             return Err(ForkError::new(
-                ForkOutcome::Unknown,
+                outcome,
                 anyhow!(
                     "donor fork ok without outcome=pending (got {:?})",
                     parsed.outcome
@@ -657,7 +687,7 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let _ = self.finish_op(target, &operation_id, outcome);
+            let outcome = self.finish_propagating(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!("donor fork ok but missing pid"),
@@ -670,7 +700,7 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let _ = self.finish_op(target, &operation_id, outcome);
+            let outcome = self.finish_propagating(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 anyhow!("donor fork missing identity_pinned=true; refusing register"),
@@ -699,7 +729,7 @@ impl DonorHandle {
                 .abort_until_terminal(&operation_id)
                 .await
                 .unwrap_or(ForkOutcome::Unknown);
-            let _ = self.finish_op(target, &operation_id, outcome);
+            let outcome = self.finish_propagating(target, &operation_id, outcome);
             return Err(ForkError::new(
                 outcome,
                 err.context("fork identity register (pidfd) failed"),
@@ -722,7 +752,7 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(pin_out);
-                    let _ = self.finish_op(target, &operation_id, outcome);
+                    let outcome = self.finish_propagating(target, &operation_id, outcome);
                     return Err(ForkError::new(
                         if outcome.allows_cold_fallback() {
                             outcome
@@ -742,7 +772,7 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(ForkOutcome::Unknown);
-                    let _ = self.finish_op(target, &operation_id, outcome);
+                    let outcome = self.finish_propagating(target, &operation_id, outcome);
                     return Err(ForkError::new(
                         outcome,
                         anyhow!("fork child exited before pin release / connect"),
@@ -754,7 +784,7 @@ impl DonorHandle {
                     .abort_until_terminal(&operation_id)
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
-                let _ = self.finish_op(target, &operation_id, outcome);
+                let outcome = self.finish_propagating(target, &operation_id, outcome);
                 return Err(ForkError::new(
                     outcome,
                     err.context("fork-pin failed"),
@@ -790,7 +820,7 @@ impl DonorHandle {
                         .abort_until_terminal(&operation_id)
                         .await
                         .unwrap_or(prior);
-                    let _ = self.finish_op(target, &operation_id, abort_out);
+                    let abort_out = self.finish_propagating(target, &operation_id, abort_out);
                     Err(ForkError::new(
                         ForkOutcome::Unknown,
                         anyhow!("fork ACK/STATUS not committed (outcome={abort_out:?})"),
@@ -802,7 +832,7 @@ impl DonorHandle {
                     .abort_until_terminal(&operation_id)
                     .await
                     .unwrap_or(ForkOutcome::Unknown);
-                let _ = self.finish_op(target, &operation_id, outcome);
+                let outcome = self.finish_propagating(target, &operation_id, outcome);
                 Err(ForkError::new(
                     outcome,
                     err.context("fork connect failed"),
@@ -901,6 +931,7 @@ impl DonorHandle {
     }
 
     fn finish_op_committed(&self, target: &mut Worker, operation_id: &str) -> Result<(), anyhow::Error> {
+        let slot_key = target.slot_key();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let Some(p) = pending.get(operation_id) else {
@@ -908,6 +939,12 @@ impl DonorHandle {
                     "StaleCompletion: missing pending for committed op={operation_id}"
                 ));
             };
+            if p.slot_key != slot_key {
+                return Err(anyhow!(
+                    "StaleCompletion: slot_key mismatch pending={} target={slot_key}",
+                    p.slot_key
+                ));
+            }
             if p.slot_generation != target.start_generation {
                 return Err(anyhow!(
                     "StaleCompletion: gen mismatch pending={} target={} op={operation_id}",
@@ -915,11 +952,13 @@ impl DonorHandle {
                     target.start_generation
                 ));
             }
-            if !target.clear_fork_resolving_only(operation_id) {
+            if target.fork_op() != Some(operation_id) {
                 return Err(anyhow!(
                     "StaleCompletion: fork_op mismatch on commit op={operation_id}"
                 ));
             }
+            // Token checks pass — mutate atomically.
+            let _ = target.clear_fork_resolving_only(operation_id);
             pending.remove(operation_id);
         }
         let donor = self.clone();
@@ -930,55 +969,91 @@ impl DonorHandle {
         Ok(())
     }
 
+    /// Local NeverSent only: pending exists, fork_sent=false, matching token.
+    fn finish_never_sent(
+        &self,
+        target: &mut Worker,
+        operation_id: &str,
+    ) -> Result<(), anyhow::Error> {
+        let slot_key = target.slot_key();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = pending.get(operation_id) else {
+                return Err(anyhow!(
+                    "StaleCompletion: missing pending for NeverSent op={operation_id}"
+                ));
+            };
+            if p.fork_sent {
+                return Err(anyhow!(
+                    "StaleCompletion: Cannot classify as NeverSent after fork_sent"
+                ));
+            }
+            if p.slot_key != slot_key || p.slot_generation != target.start_generation {
+                return Err(anyhow!(
+                    "StaleCompletion: token mismatch on NeverSent op={operation_id}"
+                ));
+            }
+            if target.fork_op() != Some(operation_id) {
+                return Err(anyhow!(
+                    "StaleCompletion: fork_op mismatch on NeverSent op={operation_id}"
+                ));
+            }
+            pending.remove(operation_id);
+        }
+        target.clear_failed_attach();
+        Ok(())
+    }
+
     /// Apply terminal outcome to this slot only when the token still matches.
-    /// Returns Err(StaleCompletion) without mutating worker/socket/metrics.
+    /// Returns Err(StaleCompletion) without mutating pending/worker/socket/metrics.
     fn finish_op(
         &self,
         target: &mut Worker,
         operation_id: &str,
         outcome: ForkOutcome,
     ) -> Result<(), anyhow::Error> {
+        let slot_key = target.slot_key();
+        let terminal = matches!(
+            outcome,
+            ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated | ForkOutcome::Committed
+        );
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            match pending.get(operation_id) {
-                Some(p) if p.slot_generation != target.start_generation => {
-                    return Err(anyhow!(
-                        "StaleCompletion: gen mismatch pending={} target={} op={operation_id}",
-                        p.slot_generation,
-                        target.start_generation
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    // NeverSent cleanup may remove nothing if already gone — only OK for NeverCreated.
-                    if !matches!(outcome, ForkOutcome::NeverCreated) {
-                        return Err(anyhow!(
-                            "StaleCompletion: missing pending for op={operation_id} outcome={outcome:?}"
-                        ));
-                    }
-                }
+            let Some(p) = pending.get(operation_id) else {
+                return Err(anyhow!(
+                    "StaleCompletion: missing pending for op={operation_id} outcome={outcome:?}"
+                ));
+            };
+            if p.slot_key != slot_key {
+                return Err(anyhow!(
+                    "StaleCompletion: slot_key mismatch pending={} target={slot_key}",
+                    p.slot_key
+                ));
             }
-            if matches!(
-                outcome,
-                ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated | ForkOutcome::Committed
-            ) {
+            if p.slot_generation != target.start_generation {
+                return Err(anyhow!(
+                    "StaleCompletion: gen mismatch pending={} target={} op={operation_id}",
+                    p.slot_generation,
+                    target.start_generation
+                ));
+            }
+            // Require exact ownership token — None is never a match.
+            if target.fork_op() != Some(operation_id) {
+                return Err(anyhow!(
+                    "StaleCompletion: fork_op mismatch op={operation_id} have={:?}",
+                    target.fork_op()
+                ));
+            }
+            if terminal {
                 pending.remove(operation_id);
             }
-        }
-        if target.fork_op().is_some_and(|op| op != operation_id) {
-            return Err(anyhow!(
-                "StaleCompletion: refusing finish side effects for foreign op"
-            ));
         }
         if outcome.allows_cold_fallback() {
             target.clear_failed_attach();
         } else {
             target.quarantine_failed_attach(Some(operation_id));
         }
-        if matches!(
-            outcome,
-            ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated | ForkOutcome::Committed
-        ) {
+        if terminal {
             let donor = self.clone();
             let op = operation_id.to_string();
             tokio::spawn(async move {
