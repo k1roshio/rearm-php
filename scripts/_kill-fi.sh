@@ -40,7 +40,7 @@ if [[ -d "${STATE_DIR}" ]]; then
     fi
     exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
     cmd="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
-    if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -qx "REARM_FI_RUN_ID=${run_id}"; then
+    if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
       echo "FAIL-CLOSED skip kill pid=${pid}: run-id not in environ" >&2
       echo "runid_environ_miss ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
       continue
@@ -57,14 +57,24 @@ if [[ -d "${STATE_DIR}" ]]; then
     done
     if [[ -e "/proc/${pid}" ]]; then
       exe2="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
-      if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -qx "REARM_FI_RUN_ID=${run_id}"; then
+      if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
         echo "FAIL-CLOSED skip SIGKILL pid=${pid}: run-id lost (possible reuse)" >&2
         echo "runid_lost_before_kill ${pid}" >>"${STATE_DIR}/kill-fi.errors"
       elif [[ "${exe2}" == "${BIN_HINT}" ]] || [[ "${exe2}" == *rearm-server ]]; then
         kill -KILL "${pid}" 2>/dev/null || true
       fi
     fi
+    if [[ -e "/proc/${pid}" ]]; then
+      echo "unresolved cleanup pid=${pid} still live after TERM/KILL" >&2
+      echo "still_alive ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
+      # Keep metadata as failure evidence.
+      continue
+    fi
     rm -f "${f}" "${base}.runid" "${base}.identity"
   done
+fi
+if [[ -f "${STATE_DIR}/kill-fi.errors" ]]; then
+  echo "kill-fi reported unresolved errors under ${STATE_DIR}/kill-fi.errors" >&2
+  exit 1
 fi
 echo "cleaned scoped FI pids under ${STATE_DIR}"

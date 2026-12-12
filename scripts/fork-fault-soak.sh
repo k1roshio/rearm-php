@@ -277,6 +277,11 @@ assert_orphan_watch_clean() {
     if [[ -e "/proc/${pid}" ]]; then
       local cur
       cur="$(proc_starttime "${pid}" || true)"
+      # Unreadable identity while /proc exists = unresolved failure (not clean).
+      if [[ -z "${cur}" ]]; then
+        echo "orphan watch unresolved: pid=${pid} /proc live but starttime unreadable" >&2
+        return 1
+      fi
       if [[ "${cur}" == "${st}" ]]; then
         echo "orphan/surviving pid=${pid} starttime=${st} still live" >&2
         return 1

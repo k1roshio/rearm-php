@@ -16,7 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use futures::future::BoxFuture;
 use rearm_protocol::RequestFrame;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -186,24 +186,26 @@ struct ClaimDue {
     dropped: usize,
 }
 
-/// Single-mutex FORGET ledger: queue + inflight + reserved + retired (one linearization).
+/// Single-mutex FORGET ledger: queue + inflight + reserved + local-gen watermark.
 #[derive(Default)]
 struct ForgetBook {
     queue: VecDeque<ForgetEntry>,
     inflight: HashMap<String, ForgetEntry>,
-    /// Active fork ops that reserved a future FORGET slot (op → epoch).
+    /// Active fork ops that reserved a future FORGET slot (op → wire epoch).
     reserved: HashMap<String, u64>,
     high_water: usize,
-    /// Epochs retired under this mutex — Drop must not restore into them.
-    retired: HashSet<u64>,
+    /// Wire epoch currently admitted (protocol nonce).
     active_epoch: Option<u64>,
-    /// Bounded watermark of recently retired epochs (monotone generations).
-    retired_order: VecDeque<u64>,
+    /// Monotonic local generation of activations (never reused).
+    local_gen: u64,
+    /// Wire epoch → local gen at activation.
+    epoch_to_gen: HashMap<u64, u64>,
+    /// Local gens strictly below this watermark are permanently retired.
+    retired_before_gen: u64,
 }
 
 impl ForgetBook {
     const CAP: usize = 256;
-    const RETIRED_KEEP: usize = 64;
 
     fn depth(&self) -> usize {
         self.queue.len() + self.inflight.len() + self.reserved.len()
@@ -222,23 +224,65 @@ impl ForgetBook {
             || self.queue.iter().any(|e| e.operation_id == op)
     }
 
-    fn epoch_live(&self, epoch: u64) -> bool {
-        self.active_epoch == Some(epoch) && !self.retired.contains(&epoch)
+    fn gen_of(&self, epoch: u64) -> Option<u64> {
+        self.epoch_to_gen.get(&epoch).copied()
     }
 
-    fn set_active_epoch(&mut self, epoch: u64) -> Result<(), &'static str> {
-        // Never revive a previously retired generation.
-        if self.retired.contains(&epoch) {
-            return Err("epoch_previously_retired");
+    fn epoch_proven_retired(&self, epoch: u64) -> bool {
+        self.gen_of(epoch)
+            .is_some_and(|g| g < self.retired_before_gen)
+    }
+
+    fn epoch_live(&self, epoch: u64) -> bool {
+        self.active_epoch == Some(epoch)
+            && self
+                .gen_of(epoch)
+                .is_some_and(|g| g >= self.retired_before_gen)
+    }
+
+    /// Activate wire epoch under a new local generation. Never revives a retired gen.
+    /// Refuses replacing a different live epoch without prior retire.
+    fn set_active_epoch(&mut self, epoch: u64) -> Result<u64, &'static str> {
+        if let Some(g) = self.gen_of(epoch) {
+            if g < self.retired_before_gen {
+                return Err("epoch_previously_retired");
+            }
+            if self.active_epoch == Some(epoch) {
+                return Ok(g);
+            }
         }
+        if let Some(cur) = self.active_epoch {
+            if cur != epoch {
+                return Err("previous_epoch_not_retired");
+            }
+        }
+        self.local_gen = self.local_gen.saturating_add(1);
+        let gen = self.local_gen;
+        self.epoch_to_gen.insert(epoch, gen);
         self.active_epoch = Some(epoch);
-        Ok(())
+        Ok(gen)
+    }
+
+    /// Undo a book activation that never published to donor_epoch (split-state rollback).
+    fn rollback_uncommitted_epoch(&mut self, epoch: u64) {
+        if self.active_epoch == Some(epoch) {
+            self.active_epoch = None;
+            // Do not advance retired watermark — epoch was never committed.
+            self.epoch_to_gen.remove(&epoch);
+        }
     }
 
     /// Reserve capacity before FORK send. Err when ledger full.
     fn try_reserve(&mut self, operation_id: &str, epoch: u64) -> Result<(), &'static str> {
         if !self.epoch_live(epoch) {
             return Err("epoch_retired");
+        }
+        if let Some(prev) = self.reserved.get(operation_id) {
+            return if *prev == epoch {
+                Ok(())
+            } else {
+                Err("reservation_epoch_mismatch")
+            };
         }
         if self.contains(operation_id) {
             return Ok(());
@@ -256,10 +300,21 @@ impl ForgetBook {
     }
 
     /// Enqueue converting a prior reservation, or consuming a free slot.
+    /// Proven retirement drops reservation. Mismatch without proof keeps reservation.
     fn try_enqueue(&mut self, entry: ForgetEntry) -> Result<(), (ForgetEntry, &'static str)> {
-        if self.retired.contains(&entry.epoch) || self.active_epoch != Some(entry.epoch) {
+        if self.epoch_proven_retired(entry.epoch) {
             self.reserved.remove(&entry.operation_id);
             return Err((entry, "epoch_retired"));
+        }
+        if self.active_epoch != Some(entry.epoch) {
+            // Preserve obligation — partial publication / fence race, not proven retire.
+            return Err((entry, "epoch_mismatch_preserved"));
+        }
+        match self.reserved.get(&entry.operation_id).copied() {
+            Some(ep) if ep != entry.epoch => {
+                return Err((entry, "reservation_epoch_mismatch"));
+            }
+            _ => {}
         }
         let had_reservation = self.reserved.remove(&entry.operation_id).is_some();
         if self.inflight.contains_key(&entry.operation_id)
@@ -275,12 +330,10 @@ impl ForgetBook {
         Ok(())
     }
 
-    /// Claim one due entry using **book.active_epoch** only (ignore stale snapshots).
-    /// Stale external session → refuse claim, do not delete live rows.
-    /// `dropped` counts only entries proven retired under this mutex.
+    /// Claim one due entry using **book.active_epoch** only.
+    /// `dropped` counts only proven-retired rows.
     fn claim_due(&mut self, now: Instant) -> ClaimDue {
         let Some(live) = self.active_epoch else {
-            // No active session ≠ retirement; preserve obligations, do not claim.
             return ClaimDue {
                 claim: None,
                 dropped: 0,
@@ -290,12 +343,11 @@ impl ForgetBook {
         let mut claimed = None;
         let mut dropped = 0usize;
         while let Some(e) = self.queue.pop_front() {
-            if self.retired.contains(&e.epoch) {
+            if self.epoch_proven_retired(e.epoch) {
                 dropped += 1;
                 continue;
             }
             if e.epoch != live {
-                // Not authoritative retirement — keep until retire_epoch.
                 rest.push_back(e);
                 continue;
             }
@@ -315,8 +367,7 @@ impl ForgetBook {
         }
     }
 
-    /// Retire an epoch exactly once under this mutex. Inflight stays until its guard
-    /// observes `retired` and clears without requeue (no double-count).
+    /// Retire wire epoch via local-gen watermark (never revivable).
     fn retire_epoch(&mut self, retired: u64) -> usize {
         let before_q = self.queue.len();
         self.queue.retain(|e| e.epoch != retired);
@@ -324,14 +375,8 @@ impl ForgetBook {
         let before_r = self.reserved.len();
         self.reserved.retain(|_, ep| *ep != retired);
         let cleared_reserved = before_r.saturating_sub(self.reserved.len());
-        self.retired.insert(retired);
-        self.retired_order.push_back(retired);
-        while self.retired_order.len() > Self::RETIRED_KEEP {
-            if let Some(old) = self.retired_order.pop_front() {
-                if !self.retired_order.contains(&old) {
-                    self.retired.remove(&old);
-                }
-            }
+        if let Some(g) = self.gen_of(retired) {
+            self.retired_before_gen = self.retired_before_gen.max(g.saturating_add(1));
         }
         if self.active_epoch == Some(retired) {
             self.active_epoch = None;
@@ -448,9 +493,52 @@ impl Drop for ForgetClaimGuard {
     }
 }
 
+/// If execute_shutdown panics/aborts before publishing, force dirty Stopped.
+struct ShutdownPublishGuard {
+    lifecycle: Arc<Mutex<Lifecycle>>,
+    done: Arc<Notify>,
+    armed: bool,
+}
+
+impl ShutdownPublishGuard {
+    fn new(lifecycle: Arc<Mutex<Lifecycle>>, done: Arc<Notify>) -> Self {
+        Self {
+            lifecycle,
+            done,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ShutdownPublishGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut life) = self.lifecycle.try_lock() {
+            if life.phase != LifecyclePhase::Stopped {
+                life.phase = LifecyclePhase::Stopped;
+                life.shutdown_result = Some(ShutdownResult {
+                    dirty: true,
+                    pending_ops: usize::MAX,
+                    forget_pending: usize::MAX,
+                });
+                if let Some(n) = life.shutdown_done.take() {
+                    n.notify_waiters();
+                }
+            }
+        }
+        self.done.notify_waiters();
+        warn!("shutdown owner exited without publish; forced dirty Stopped");
+    }
+}
+
 /// If recover is cancelled mid-await, leave Degraded instead of stuck Recovering.
 /// When lifecycle mutex is contended, set `heal` so the next owner of the lock heals.
-/// Successful heal always clears `epoch_cancelling` for this generation.
 struct RecoveringGuard {
     lifecycle: Arc<Mutex<Lifecycle>>,
     heal: Arc<AtomicBool>,
@@ -482,18 +570,14 @@ impl RecoveringGuard {
         self.finished = true;
     }
 
-    /// Single sync transition: Recovering→Degraded + clear cancel fence for `gen`.
-    fn heal_locked(
-        life: &mut Lifecycle,
-        gen: u64,
-        epoch_cancelling: &AtomicBool,
-    ) -> bool {
+    /// Single sync transition: Recovering→Degraded for `gen`.
+    /// Does NOT clear epoch_cancelling — admission stays fenced until owners quiesce.
+    fn heal_locked(life: &mut Lifecycle, gen: u64) -> bool {
         if life.phase == LifecyclePhase::Recovering && life.generation == gen {
             life.phase = LifecyclePhase::Degraded;
-            epoch_cancelling.store(false, Ordering::Relaxed);
             warn!(
                 gen,
-                "recover cancelled mid-flight; lifecycle → Degraded (cancel fence cleared)"
+                "recover cancelled mid-flight; lifecycle → Degraded (cancel fence retained)"
             );
             true
         } else {
@@ -511,10 +595,11 @@ impl Drop for RecoveringGuard {
         self.heal_gen.store(self.gen, Ordering::SeqCst);
         self.heal.store(true, Ordering::SeqCst);
         if let Ok(mut life) = self.lifecycle.try_lock() {
-            if Self::heal_locked(&mut life, self.gen, &self.epoch_cancelling) {
+            if Self::heal_locked(&mut life, self.gen) {
                 self.heal.store(false, Ordering::SeqCst);
             }
         }
+        let _ = &self.epoch_cancelling; // retained until owners quiesce / finish_recover
     }
 }
 
@@ -599,13 +684,15 @@ struct PendingFork {
     /// Child PID from FORK response (for pin/ACK identity checks).
     #[allow(dead_code)]
     child_pid: Option<u32>,
-    /// Donor epoch that owned this op (immutable transaction identity).
-    epoch: Option<u64>,
+    /// Immutable ForkKey epoch (set once at admission; never Option).
+    epoch: u64,
     /// Wall clock for backlog metrics (not Abort eligibility).
     created_at: Instant,
     phase: OpPhase,
-    /// Cached remote terminal — skip re-Abort; only retry local apply.
-    terminal_proof: Option<ForkOutcome>,
+    /// Authentic remote death proof only (AbortedReaped / NeverCreated).
+    death_proof: Option<ForkOutcome>,
+    /// Sticky local-reap instruction (not a death proof).
+    local_reap_intent: bool,
     /// Fair retry scheduling.
     next_retry_at: Instant,
     attempts: u32,
@@ -975,10 +1062,20 @@ impl DonorHandle {
         }
     }
 
-    fn store_terminal_proof(&self, operation_id: &str, outcome: ForkOutcome) {
+    fn store_death_proof(&self, operation_id: &str, outcome: ForkOutcome) {
+        if !outcome.is_remote_reap_proof() {
+            return;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = pending.get_mut(operation_id) {
-            p.terminal_proof = Some(outcome);
+            p.death_proof = Some(outcome);
+        }
+    }
+
+    fn mark_local_reap_intent(&self, operation_id: &str) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pending.get_mut(operation_id) {
+            p.local_reap_intent = true;
         }
     }
 
@@ -1085,10 +1182,10 @@ impl DonorHandle {
         // Fast paths first — avoid donor mutex when proof/NeverSent already known.
         // LocalReapRequired is also sticky: keep driving pidfd/Child reap without
         // re-deriving from donor liveness (and without treating it as cold-safe).
-        let out = if let Some(proof) = snap.terminal_proof.filter(|o| {
-            o.allows_cold_fallback() || o.requires_local_reap()
-        }) {
+        let out = if let Some(proof) = snap.death_proof.filter(|o| o.is_remote_reap_proof()) {
             proof
+        } else if snap.local_reap_intent {
+            ForkOutcome::LocalReapRequired
         } else if !snap.fork_sent {
             ForkOutcome::NeverCreated
         } else {
@@ -1110,15 +1207,7 @@ impl DonorHandle {
                     ForkOutcome::DonorDeadUnresolved
                 }
             } else {
-                let key = match snap.epoch {
-                    Some(ep) => ForkKey::new(ep, op),
-                    None => {
-                        warn!(%op, "reconciler abort skipped: pending missing immutable epoch");
-                        self.schedule_retry(op, Duration::from_millis(200));
-                        claim.disarm();
-                        return false;
-                    }
-                };
+                let key = ForkKey::new(snap.epoch, op);
                 match self.abort_until_terminal(&key).await {
                     Ok(o) => o,
                     Err(err) => {
@@ -1148,12 +1237,11 @@ impl DonorHandle {
                 claim.disarm();
                 return false;
             }
-            ForkOutcome::AbortedReaped
-            | ForkOutcome::NeverCreated
-            | ForkOutcome::LocalReapRequired => {
-                // Cache remote proofs; also stash LocalReapRequired so retries stay on
-                // the local-reap path (still never treated as cold-fallback proof).
-                self.store_terminal_proof(op, out);
+            ForkOutcome::AbortedReaped | ForkOutcome::NeverCreated => {
+                self.store_death_proof(op, out);
+            }
+            ForkOutcome::LocalReapRequired => {
+                self.mark_local_reap_intent(op);
             }
         }
         match self
@@ -1167,13 +1255,7 @@ impl DonorHandle {
                 claim.disarm();
                 info!(%op, ?out, "reconciler applied terminal/local-reap to slot");
                 if snap.fork_sent {
-                    // Epoch from pending snapshot — never re-read current session.
-                    if let Some(ep) = forget_epoch {
-                        self.enqueue_forget(op.to_string(), Some(ep));
-                    } else {
-                        self.forget_dropped.fetch_add(1, Ordering::Relaxed);
-                        warn!(%op, "forget obligation lost: pending had no epoch");
-                    }
+                    self.enqueue_forget(op.to_string(), Some(forget_epoch));
                 } else {
                     // NeverSent: release reserved capacity without FORGET.
                     self.forget_book
@@ -1215,14 +1297,28 @@ impl DonorHandle {
         };
         let mut book = self.forget_book.lock().unwrap_or_else(|e| e.into_inner());
         if let Err((_e, reason)) = book.try_enqueue(entry) {
-            self.forget_dropped.fetch_add(1, Ordering::Relaxed);
-            warn!(
-                %operation_id,
-                epoch,
-                %reason,
-                depth = book.depth(),
-                "forget obligation rejected (counted; warm admission should pause at cap)"
-            );
+            match reason {
+                "epoch_mismatch_preserved" | "reservation_epoch_mismatch" => {
+                    // Reservation retained — not a silent loss; fence inconsistency.
+                    warn!(
+                        %operation_id,
+                        epoch,
+                        %reason,
+                        depth = book.depth(),
+                        "forget enqueue deferred: obligation preserved under reservation"
+                    );
+                }
+                _ => {
+                    self.forget_dropped.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        %operation_id,
+                        epoch,
+                        %reason,
+                        depth = book.depth(),
+                        "forget obligation rejected (counted)"
+                    );
+                }
+            }
             return;
         }
         drop(book);
@@ -1528,8 +1624,9 @@ impl DonorHandle {
             return;
         }
         let gen = heal_gen.load(Ordering::SeqCst);
-        if RecoveringGuard::heal_locked(life, gen, epoch_cancelling) {
+        if RecoveringGuard::heal_locked(life, gen) {
             heal.store(false, Ordering::SeqCst);
+            let _ = epoch_cancelling; // cleared only after owners quiesce
         } else if life.phase != LifecyclePhase::Recovering || life.generation != gen {
             // Stale heal bit for a finished/superseded recovery.
             heal.store(false, Ordering::SeqCst);
@@ -1565,12 +1662,13 @@ impl DonorHandle {
         if success {
             life.generation = life.generation.saturating_add(1);
             life.phase = LifecyclePhase::Healthy;
+            self.epoch_cancelling.store(false, Ordering::Relaxed);
         } else {
             life.phase = LifecyclePhase::Degraded;
-        }
-        // Cancelled recovery must not leave epoch_cancelling stuck.
-        if !success {
-            self.epoch_cancelling.store(false, Ordering::Relaxed);
+            // Clear cancel fence only when no Active owners remain.
+            if self.active_pending_count() == 0 {
+                self.epoch_cancelling.store(false, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1782,31 +1880,39 @@ impl DonorHandle {
     }
 
     /// Bind or verify donor epoch from a wire response. Epoch 0 is never valid.
+    /// Book activation commits first; atomic session publish second — never leave
+    /// donor_epoch published without a matching live book generation.
     fn accept_epoch(&self, epoch: u64) -> Result<(), anyhow::Error> {
         if epoch == 0 {
             return Err(anyhow!("donor epoch 0 is invalid"));
         }
-        match self
-            .donor_epoch
-            .compare_exchange(0, epoch, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => {
-                self.forget_book
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .set_active_epoch(epoch)
+        let mut book = self.forget_book.lock().unwrap_or_else(|e| e.into_inner());
+        match self.donor_epoch.load(Ordering::SeqCst) {
+            0 => {
+                book.set_active_epoch(epoch)
                     .map_err(|r| anyhow!("donor epoch activate refused: {r}"))?;
-                Ok(())
+                match self.donor_epoch.compare_exchange(
+                    0,
+                    epoch,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(prev) if prev == epoch => Ok(()),
+                    Err(prev) => {
+                        book.rollback_uncommitted_epoch(epoch);
+                        Err(anyhow!(
+                            "donor epoch race: wire={epoch} session={prev} (book rolled back)"
+                        ))
+                    }
+                }
             }
-            Err(prev) if prev == epoch => {
-                self.forget_book
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .set_active_epoch(epoch)
+            prev if prev == epoch => {
+                book.set_active_epoch(epoch)
                     .map_err(|r| anyhow!("donor epoch re-activate refused: {r}"))?;
                 Ok(())
             }
-            Err(prev) => Err(anyhow!("donor epoch mismatch: wire={epoch} session={prev}")),
+            prev => Err(anyhow!("donor epoch mismatch: wire={epoch} session={prev}")),
         }
     }
 
@@ -1981,36 +2087,39 @@ impl DonorHandle {
         let slot_generation = target.start_generation;
         let operation_id = Uuid::new_v4().to_string();
         let sock = target.sock_path.to_string_lossy().into_owned();
-        let fork_epoch = self.session_epoch().ok_or_else(|| {
-            ForkError::new(
-                ForkOutcome::NeverCreated,
-                anyhow!("fork refused: donor session epoch not negotiated"),
-            )
-        })?;
-        let key = ForkKey::new(fork_epoch, operation_id.clone());
-        // Reserve FORGET capacity BEFORE pending insert — no post-FORK obligation loss.
-        {
+        // Atomic admission fence: book → pending. Read live epoch, reserve, register
+        // Active owner under one critical section so retirement cannot clear the reserve
+        // between steps.
+        let (fork_epoch, key) = {
             let mut book = self.forget_book.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(reason) = book.try_reserve(&operation_id, fork_epoch) {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let fork_epoch = match book.active_epoch {
+                Some(e) if book.epoch_live(e) => e,
+                _ => {
+                    return Err(ForkError::new(
+                        ForkOutcome::NeverCreated,
+                        anyhow!("fork refused: donor session epoch not live in forget book"),
+                    ));
+                }
+            };
+            if self.session_epoch() != Some(fork_epoch) {
                 return Err(ForkError::new(
                     ForkOutcome::NeverCreated,
-                    anyhow!("fork refused: forget ledger {reason}; cold fallback"),
+                    anyhow!("fork refused: session/book epoch disagree"),
                 ));
             }
-        }
-        // Refuse overlapping ops for the same pool+slot(+gen) in one lock transaction.
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.values().any(|p| p.slot_key == slot_key) {
-                self.forget_book
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .release_reservation(&operation_id);
                 return Err(ForkError::new(
                     ForkOutcome::Unknown,
                     anyhow!(
                         "fork refused: slot {slot_key} gen={slot_generation} still has unresolved pending fork"
                     ),
+                ));
+            }
+            if let Err(reason) = book.try_reserve(&operation_id, fork_epoch) {
+                return Err(ForkError::new(
+                    ForkOutcome::NeverCreated,
+                    anyhow!("fork refused: forget ledger {reason}; cold fallback"),
                 ));
             }
             pending.insert(
@@ -2022,15 +2131,17 @@ impl DonorHandle {
                     sock: sock.clone(),
                     fork_sent: false,
                     child_pid: None,
-                    epoch: Some(fork_epoch),
+                    epoch: fork_epoch,
                     created_at: Instant::now(),
                     phase: OpPhase::Active,
-                    terminal_proof: None,
+                    death_proof: None,
+                    local_reap_intent: false,
                     next_retry_at: Instant::now(),
                     attempts: 0,
                 },
             );
-        }
+            (fork_epoch, ForkKey::new(fork_epoch, operation_id.clone()))
+        };
         // Cancel-safe: Drop hands Active→Abandoned if await is cancelled mid-flight.
         let mut op_guard = ForkOpGuard::arm(
             Arc::clone(&self.pending),
@@ -2655,12 +2766,7 @@ impl DonorHandle {
             let _ = target.clear_fork_resolving_only(operation_id);
             pending.remove(operation_id);
         }
-        if let Some(ep) = forget_epoch {
-            self.enqueue_forget(operation_id.to_string(), Some(ep));
-        } else {
-            self.forget_dropped.fetch_add(1, Ordering::Relaxed);
-            warn!(%operation_id, "forget obligation lost on commit: no epoch");
-        }
+        self.enqueue_forget(operation_id.to_string(), Some(forget_epoch));
         Ok(())
     }
 
@@ -2762,12 +2868,9 @@ impl DonorHandle {
             target.quarantine_failed_attach(Some(operation_id));
         }
         if terminal {
-            if let Some(ep) = forget_epoch {
-                self.enqueue_forget(operation_id.to_string(), Some(ep));
-            } else {
-                self.forget_dropped.fetch_add(1, Ordering::Relaxed);
-                warn!(%operation_id, "forget obligation lost: no epoch on terminal");
-            }
+            self.enqueue_forget(operation_id.to_string(), Some(forget_epoch));
+        } else if outcome.requires_local_reap() {
+            self.mark_local_reap_intent(operation_id);
         }
         Ok(())
     }
@@ -2894,7 +2997,13 @@ impl DonorHandle {
                     // Absolute work budget independent of any caller's join deadline/cancel.
                     let work_deadline = Instant::now() + Duration::from_secs(15);
                     let handle = tokio::spawn(async move {
+                        // Panic-safe publish: Drop guard forces dirty Stopped if body panics.
+                        let publish = ShutdownPublishGuard::new(
+                            Arc::clone(&owner.lifecycle),
+                            Arc::clone(&done_n),
+                        );
                         owner.execute_shutdown(work_deadline).await;
+                        publish.disarm();
                         done_n.notify_waiters();
                     });
                     *self
@@ -2906,16 +3015,28 @@ impl DonorHandle {
             }
         };
         {
-            let mut life = self.lifecycle.lock().await;
-            if life.phase == LifecyclePhase::Stopping {
-                life.shutdown_done = Some(Arc::clone(&done));
+            let left = join_deadline.saturating_duration_since(Instant::now());
+            match timeout(left.max(Duration::from_millis(1)), self.lifecycle.lock()).await {
+                Ok(mut life) => {
+                    if life.phase == LifecyclePhase::Stopping {
+                        life.shutdown_done = Some(Arc::clone(&done));
+                    }
+                }
+                Err(_) => return Err(anyhow!("donor shutdown join timed out (lifecycle lock)")),
             }
         }
         loop {
             let notified = done.notified();
             tokio::pin!(notified);
             {
-                let life = self.lifecycle.lock().await;
+                let left = join_deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(anyhow!("donor shutdown join timed out"));
+                }
+                let life = match timeout(left, self.lifecycle.lock()).await {
+                    Ok(life) => life,
+                    Err(_) => return Err(anyhow!("donor shutdown join timed out (lifecycle lock)")),
+                };
                 if life.phase == LifecyclePhase::Stopped {
                     return match &life.shutdown_result {
                         Some(r) if !r.dirty && r.pending_ops == 0 && r.forget_pending == 0 => {
@@ -3173,10 +3294,11 @@ mod tests {
                 sock: "/tmp/x".into(),
                 fork_sent: true,
                 child_pid: Some(42),
-                epoch: Some(1),
+                epoch: 1,
                 created_at: Instant::now(),
                 phase: OpPhase::Active,
-                terminal_proof: None,
+                death_proof: None,
+                local_reap_intent: false,
                 next_retry_at: Instant::now(),
                 attempts: 0,
             },
@@ -3203,10 +3325,11 @@ mod tests {
                 sock: "/tmp/x".into(),
                 fork_sent: false,
                 child_pid: None,
-                epoch: Some(1),
+                epoch: 1,
                 created_at: Instant::now(),
                 phase: OpPhase::Active,
-                terminal_proof: None,
+                death_proof: None,
+                local_reap_intent: false,
                 next_retry_at: Instant::now(),
                 attempts: 0,
             },
@@ -3556,17 +3679,25 @@ mod tests {
     #[test]
     fn forget_claim_due_reports_drops_with_claim() {
         let mut book = ForgetBook::default();
-        book.set_active_epoch(2).unwrap();
-        book.retired.insert(1);
+        book.set_active_epoch(1).unwrap();
         book.queue.push_back(ForgetEntry {
             operation_id: "stale".into(),
             epoch: 1,
             attempts: 0,
             next_at: Instant::now(),
         });
+        let _ = book.retire_epoch(1);
+        book.set_active_epoch(2).unwrap();
         book.queue.push_back(ForgetEntry {
             operation_id: "live".into(),
             epoch: 2,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        // Re-insert stale row to simulate pre-retire queue residue under watermark.
+        book.queue.push_front(ForgetEntry {
+            operation_id: "stale2".into(),
+            epoch: 1,
             attempts: 0,
             next_at: Instant::now(),
         });
@@ -3575,6 +3706,8 @@ mod tests {
         assert_eq!(claim.as_ref().map(|e| e.operation_id.as_str()), Some("live"));
         assert!(book.queue.is_empty());
         assert!(book.inflight.contains_key("live"));
+        // Watermark never revives epoch 1.
+        assert_eq!(book.set_active_epoch(1), Err("epoch_previously_retired"));
     }
 
     #[test]
@@ -3643,11 +3776,49 @@ mod tests {
         assert!(!ForkOutcome::LocalReapRequired.allows_cold_fallback());
         assert!(ForkOutcome::LocalReapRequired.requires_local_reap());
         assert!(!ForkOutcome::LocalReapRequired.is_remote_reap_proof());
-        // Pool/reconciler must route requires_local_reap into apply, not quarantine-only.
-        assert!(
-            ForkOutcome::LocalReapRequired.requires_local_reap()
-                || ForkOutcome::LocalReapRequired.allows_cold_fallback()
-        );
+        // Pool gate (pool.rs): cold OR local-reap reaches begin/finish cleanup.
+        // Quarantine-only path is only for !cold && !local_reap.
+        let reaches_local_apply = |o: ForkOutcome| o.allows_cold_fallback() || o.requires_local_reap();
+        assert!(reaches_local_apply(ForkOutcome::LocalReapRequired));
+        assert!(reaches_local_apply(ForkOutcome::AbortedReaped));
+        assert!(!reaches_local_apply(ForkOutcome::Unknown));
+        assert!(!reaches_local_apply(ForkOutcome::DonorDeadUnresolved));
+        // allows_pending_retire only after Applied/AlreadyApplied — not on outcome alone.
+        assert!(!ApplyResult::Retry.allows_pending_retire());
+        assert!(ApplyResult::Applied.allows_pending_retire());
+    }
+
+    #[test]
+    fn forget_book_never_revives_retired_wire_epoch() {
+        let mut book = ForgetBook::default();
+        for i in 1..=70u64 {
+            book.set_active_epoch(i).unwrap();
+            let _ = book.retire_epoch(i);
+        }
+        // Local-gen watermark — epoch 1 stays retired forever (no 64-slot eviction).
+        assert_eq!(book.set_active_epoch(1), Err("epoch_previously_retired"));
+        assert_eq!(book.set_active_epoch(70), Err("epoch_previously_retired"));
+        book.set_active_epoch(71).unwrap();
+        assert!(book.epoch_live(71));
+    }
+
+    #[test]
+    fn forget_enqueue_preserves_reservation_on_mismatch() {
+        let mut book = ForgetBook::default();
+        book.set_active_epoch(1).unwrap();
+        book.try_reserve("op", 1).unwrap();
+        // Simulate partial publication: active moved without proven retire of reservation epoch.
+        book.active_epoch = Some(2);
+        book.epoch_to_gen.insert(2, book.local_gen + 1);
+        book.local_gen += 1;
+        let err = book.try_enqueue(ForgetEntry {
+            operation_id: "op".into(),
+            epoch: 1,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        assert!(matches!(err, Err((_, "epoch_mismatch_preserved"))));
+        assert!(book.reserved.contains_key("op"));
     }
 
     #[test]
