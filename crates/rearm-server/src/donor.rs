@@ -59,11 +59,10 @@ impl ForkOutcome {
 struct PendingFork {
     #[allow(dead_code)]
     operation_id: String,
-    worker_id: usize,
+    /// `pool_key:slot_id` — unique across short/long pools sharing one donor.
+    slot_key: String,
     #[allow(dead_code)]
     sock: String,
-    #[allow(dead_code)]
-    slot_gen: u64,
 }
 
 /// Process-wide donor used by every WorkerPool (short and long).
@@ -248,31 +247,24 @@ impl DonorHandle {
             ));
         }
 
-        // Refuse overlapping ops for the same slot until terminal.
-        {
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.values().any(|p| p.worker_id == target.id) {
-                return Err(ForkError::new(
-                    ForkOutcome::Unknown,
-                    anyhow!(
-                        "fork refused: slot {} still has unresolved pending fork",
-                        target.id
-                    ),
-                ));
-            }
-        }
-
+        let slot_key = target.slot_key();
         let operation_id = Uuid::new_v4().to_string();
         let sock = target.sock_path.to_string_lossy().into_owned();
+        // Refuse overlapping ops for the same pool+slot in one lock transaction.
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.values().any(|p| p.slot_key == slot_key) {
+                return Err(ForkError::new(
+                    ForkOutcome::Unknown,
+                    anyhow!("fork refused: slot {slot_key} still has unresolved pending fork"),
+                ));
+            }
             pending.insert(
                 operation_id.clone(),
                 PendingFork {
                     operation_id: operation_id.clone(),
-                    worker_id: target.id,
+                    slot_key: slot_key.clone(),
                     sock: sock.clone(),
-                    slot_gen: 0,
                 },
             );
         }

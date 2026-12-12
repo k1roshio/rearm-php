@@ -448,8 +448,18 @@ final class Worker
         $donorSockPath = $this->socketPath;
         $inheritedFds = $this->unixSocketFdsForPath($donorSockPath);
 
+        // Pin: block SIGCHLD until pendingForks[op]=pid is registered so a
+        // fast-exiting child cannot be waitpid'd as "other" before bookkeeping.
+        $sigBlocked = false;
+        if (function_exists('pcntl_sigprocmask')) {
+            $sigBlocked = @pcntl_sigprocmask(SIG_BLOCK, [SIGCHLD]);
+        }
+
         $pid = pcntl_fork();
         if ($pid === -1) {
+            if ($sigBlocked) {
+                @pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+            }
             $this->rememberForkTombstone($opId, 'never_created', null, true);
 
             return [
@@ -467,6 +477,10 @@ final class Worker
         }
 
         if ($pid === 0) {
+            // Child: unblock inherited mask before serve.
+            if (function_exists('pcntl_sigprocmask')) {
+                @pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+            }
             // Child: hard-drop donor FDs, rebind identity, listen on $sock.
             try {
                 fwrite(STDERR, '[rearm-worker] child enter pid='.getmypid()." sock={$sock} op={$opId}\n");
@@ -517,6 +531,9 @@ final class Worker
         }
 
         $this->pendingForks[$opId] = $pid;
+        if ($sigBlocked) {
+            @pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+        }
         fwrite(STDERR, "[rearm-worker] donor forked child pid={$pid} sock={$sock} op={$opId}\n");
         fflush(STDERR);
 
@@ -600,37 +617,37 @@ final class Worker
             $this->rememberForkTombstone($opId, 'never_created', null, true);
             $outcome = 'never_created';
             $reaped = true;
-        } elseif (! empty($this->pendingAlreadyReaped[$opId])) {
-            // SIGCHLD already waitpid'd this child — do not kill PID (reuse hazard).
-            unset($this->pendingForks[$opId], $this->pendingAlreadyReaped[$opId]);
-            $this->rememberForkTombstone($opId, 'aborted_reaped', $pid, true);
-            $outcome = 'aborted_reaped';
-            $reaped = true;
-            fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} already-reaped-by-sigchld\n");
         } elseif (! function_exists('posix_kill') || ! function_exists('pcntl_waitpid')) {
             $outcome = 'unknown';
             fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} missing posix/pcntl\n");
         } else {
-            $killed = @posix_kill($pid, SIGKILL);
-            $deadline = hrtime(true) + 2_000_000_000; // 2s monotonic ns
-            while (hrtime(true) < $deadline) {
-                // Drain SIGCHLD bookkeeping first.
-                $this->reapDonorChildren();
+            // Block SIGCHLD across check+kill+wait so reap cannot free the PID mid-window.
+            $sigBlocked = function_exists('pcntl_sigprocmask') && @pcntl_sigprocmask(SIG_BLOCK, [SIGCHLD]);
+            try {
                 if (! empty($this->pendingAlreadyReaped[$opId])) {
                     $reaped = true;
-                    break;
+                    fwrite(STDERR, "[rearm-worker] donor abort op={$opId} pid={$pid} already-reaped-by-sigchld\n");
+                } else {
+                    $killed = @posix_kill($pid, SIGKILL);
+                    $deadline = hrtime(true) + 2_000_000_000; // 2s monotonic ns
+                    while (hrtime(true) < $deadline) {
+                        $status = 0;
+                        $waited = @pcntl_waitpid($pid, $status, WNOHANG);
+                        if ($waited === $pid) {
+                            $reaped = true;
+                            break;
+                        }
+                        if ($waited === -1) {
+                            // ECHILD without our waitpid success → Unknown (PID may be wrong).
+                            break;
+                        }
+                        usleep(20_000);
+                    }
                 }
-                $status = 0;
-                $waited = @pcntl_waitpid($pid, $status, WNOHANG);
-                if ($waited === $pid) {
-                    $reaped = true;
-                    break;
+            } finally {
+                if ($sigBlocked) {
+                    @pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
                 }
-                if ($waited === -1) {
-                    // ECHILD without pendingAlreadyReaped → Unknown (may be wrong PID).
-                    break;
-                }
-                usleep(20_000);
             }
             if ($reaped) {
                 unset($this->pendingForks[$opId], $this->pendingAlreadyReaped[$opId]);

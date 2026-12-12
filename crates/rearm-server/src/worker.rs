@@ -32,6 +32,8 @@ type WorkerStream = tokio::net::TcpStream;
 /// A single long-lived PHP worker process and its socket connection.
 pub struct Worker {
     pub id: usize,
+    /// Pool namespace (`worker` / `long` / `donor`) for cross-pool pending keys.
+    pub pool_key: String,
     #[cfg_attr(not(unix), allow(dead_code))]
     pub sock_path: PathBuf,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -75,6 +77,7 @@ impl Worker {
         let sock_path = sock_dir.join(format!("{sock_prefix}-{id}.sock"));
         Self {
             id,
+            pool_key: sock_prefix.to_string(),
             sock_path,
             php_bin,
             worker_script,
@@ -90,6 +93,11 @@ impl Worker {
             requests_handled: 0,
             cached_rss_mb: None,
         }
+    }
+
+    /// Stable key across short/long pools that share a donor.
+    pub fn slot_key(&self) -> String {
+        format!("{}:{}", self.pool_key, self.id)
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -277,10 +285,11 @@ impl Worker {
         }
     }
 
-    /// Connect to a donor-forked child, then register pidfd.
+    /// Register pidfd, then connect to a donor-forked child.
     ///
-    /// Donor remains kill/reap authority until Rust sends ACK. On failure the
-    /// caller must Abort via the donor — do not bare-PID kill here.
+    /// pidfd must exist before connect so [`is_alive`] / connect_with_retry work
+    /// (forked workers have no Tokio `Child`). Donor still owns waitpid until ACK;
+    /// on failure the caller must Abort via the donor.
     pub async fn attach_forked_pending(&mut self, pid: u32) -> Result<()> {
         if !self.spawn_gate.may_spawn() {
             return Err(anyhow!("attach refused: pool draining"));
@@ -300,21 +309,28 @@ impl Worker {
             self.requests_handled = 0;
             self.cached_rss_mb = None;
             self.stream = None;
-            // CONNECT first — unique sock path is the handshake identity.
-            // Donor owns signal/reap until ACK; Rust must not kill by bare PID.
-            self.connect_with_retry(Duration::from_secs(10))
-                .await
-                .map_err(|err| {
-                    // Leave forked_pid set so owns_process blocks cold spawn until
-                    // clear_failed_attach / quarantine_failed_attach runs after Abort.
-                    err
-                })?;
+            // Durable identity BEFORE connect — without this, is_alive() is false
+            // (no Child, no registration) and every warm fork aborts into cold spawn.
             if let Err(err) = self.publish_process() {
-                self.stream = None;
+                self.forked_pid = None;
                 return Err(err);
             }
-            info!(worker = self.id, pid, "attached forked PHP worker (pending ACK)");
-            Ok(())
+            match self.connect_with_retry(Duration::from_secs(10)).await {
+                Ok(()) => {
+                    info!(
+                        worker = self.id,
+                        pid,
+                        pool = %self.pool_key,
+                        "attached forked PHP worker (pending ACK)"
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    // Keep registration + forked_pid for Abort / quarantine paths.
+                    self.stream = None;
+                    Err(err)
+                }
+            }
         }
     }
 
@@ -497,6 +513,15 @@ impl Worker {
             return Err(err);
         }
         let Some(gen) = self.registration else {
+            // Unresolved warm-fork / quarantine without registry: never pretend clean.
+            if self.fork_resolving || self.quarantined || self.forked_pid.is_some() {
+                self.quarantined = true;
+                self.fork_resolving = true;
+                return Err(anyhow!(
+                    "worker {} unresolved fork/quarantine without registry; refusing Empty",
+                    self.id
+                ));
+            }
             self.quarantined = false;
             #[cfg(unix)]
             {
