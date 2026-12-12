@@ -15,13 +15,16 @@ LOAD_PIDS=()
 KEEP_WORKDIR=0
 LOG="${WORKDIR}/server.log"
 METRICS_JSON="${WORKDIR}/metrics.json"
-STATE_DIR="${REARM_FI_STATE_DIR:-/tmp/rearm-fi-state}"
-mkdir -p "${STATE_DIR}"
 BASELINE_FORK_OPS=0
 PRE_KILL_FORK_OPS=0
 # Isolate this harness run from other FI jobs / PID reuse.
 RUN_ID="${REARM_FI_RUN_ID:-soak-$(date +%s)-$$}"
 export REARM_FI_RUN_ID="${RUN_ID}"
+# Per-run private state — never share /tmp/rearm-fi-state across soaks.
+STATE_DIR="${REARM_FI_STATE_DIR:-/tmp/rearm-fi-${RUN_ID}}"
+export REARM_FI_STATE_DIR="${STATE_DIR}"
+mkdir -p "${STATE_DIR}"
+: >"${STATE_DIR}/kill-fi.errors"
 CURL_CONNECT=(--connect-timeout 2 --max-time 5)
 
 if ! command -v cargo >/dev/null 2>&1; then

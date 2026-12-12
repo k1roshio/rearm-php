@@ -64,8 +64,22 @@ if [[ -d "${STATE_DIR}" ]]; then
         kill -KILL "${pid}" 2>/dev/null || true
       fi
     fi
-    if [[ -e "/proc/${pid}" ]]; then
-      echo "unresolved cleanup pid=${pid} still live after TERM/KILL" >&2
+    # Bounded wait after signal — /proc may linger briefly during exit/reap.
+    dead=0
+    for _ in $(seq 1 50); do
+      if [[ ! -e "/proc/${pid}" ]]; then
+        dead=1
+        break
+      fi
+      if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
+        # Identity gone (reaped or reused) — treat as cleared for this run-id.
+        dead=1
+        break
+      fi
+      sleep 0.1
+    done
+    if [[ "${dead}" -ne 1 ]]; then
+      echo "unresolved cleanup pid=${pid} still live after TERM/KILL wait" >&2
       echo "still_alive ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
       # Keep metadata as failure evidence.
       continue
@@ -73,7 +87,7 @@ if [[ -d "${STATE_DIR}" ]]; then
     rm -f "${f}" "${base}.runid" "${base}.identity"
   done
 fi
-if [[ -f "${STATE_DIR}/kill-fi.errors" ]]; then
+if [[ -s "${STATE_DIR}/kill-fi.errors" ]]; then
   echo "kill-fi reported unresolved errors under ${STATE_DIR}/kill-fi.errors" >&2
   exit 1
 fi
