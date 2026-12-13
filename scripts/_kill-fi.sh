@@ -44,6 +44,39 @@ if [[ -d "${STATE_DIR}" ]]; then
       rm -f "${f}" "${base}.runid" "${base}.identity"
       continue
     fi
+    # Pre-signal identity: require readable numeric starttime when stored.
+    if [[ -n "${expect_starttime}" ]]; then
+      if [[ ! "${expect_starttime}" =~ ^[0-9]+$ ]]; then
+        echo "FAIL-CLOSED skip kill pid=${pid}: malformed identity starttime=${expect_starttime}" >&2
+        echo "starttime_malformed ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+        continue
+      fi
+      if [[ ! -r "/proc/${pid}/stat" ]]; then
+        echo "FAIL-CLOSED skip kill pid=${pid}: /proc/stat unreadable before signal" >&2
+        echo "stat_unreadable_pre ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+        continue
+      fi
+      if ! pre_tail="$(sed 's/.*) //' "/proc/${pid}/stat" 2>/dev/null)"; then
+        echo "FAIL-CLOSED skip kill pid=${pid}: failed to parse /proc/stat before signal" >&2
+        echo "stat_parse_pre ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+        continue
+      fi
+      # shellcheck disable=SC2206
+      pre_fields=(${pre_tail})
+      pre_st="${pre_fields[19]:-}"
+      if [[ -z "${pre_st}" || ! "${pre_st}" =~ ^[0-9]+$ ]]; then
+        echo "FAIL-CLOSED skip kill pid=${pid}: missing numeric starttime before signal" >&2
+        echo "starttime_missing_pre ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+        continue
+      fi
+      if [[ "${pre_st}" != "${expect_starttime}" ]]; then
+        echo "FAIL-CLOSED skip kill pid=${pid}: starttime reuse before signal (have=${pre_st} expect=${expect_starttime})" >&2
+        echo "starttime_reuse_pre ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+        # PID already reused — treat as cleared for this run; drop metadata.
+        rm -f "${f}" "${base}.runid" "${base}.identity"
+        continue
+      fi
+    fi
     exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
     cmd="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
     if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
@@ -62,6 +95,20 @@ if [[ -d "${STATE_DIR}" ]]; then
       sleep 0.1
     done
     if [[ -e "/proc/${pid}" ]]; then
+      # Re-check starttime before KILL (reuse between TERM and KILL).
+      if [[ -n "${expect_starttime}" ]]; then
+        if [[ -r "/proc/${pid}/stat" ]] && mid_tail="$(sed 's/.*) //' "/proc/${pid}/stat" 2>/dev/null)"; then
+          # shellcheck disable=SC2206
+          mid_fields=(${mid_tail})
+          mid_st="${mid_fields[19]:-}"
+          if [[ -n "${mid_st}" && "${mid_st}" != "${expect_starttime}" ]]; then
+            echo "FAIL-CLOSED skip SIGKILL pid=${pid}: starttime changed after TERM (reuse)" >&2
+            echo "starttime_reuse_mid ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+            rm -f "${f}" "${base}.runid" "${base}.identity"
+            continue
+          fi
+        fi
+      fi
       exe2="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
       if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
         echo "FAIL-CLOSED skip SIGKILL pid=${pid}: run-id lost (possible reuse)" >&2

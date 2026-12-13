@@ -108,13 +108,6 @@ if curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/health" >/dev
   fail_keep "port ${PORT} already has a healthy rearm instance; pick REARM_FAULT_PORT"
 fi
 
-echo "==> starting rearm-server (fork_scale=true min=1 max=6) run_id=${RUN_ID} on ${REARM_HTTP_ADDR}"
-"${BIN}" >"${LOG}" 2>&1 &
-SERVER_PID=$!
-printf '%s\n' "${SERVER_PID}" >"${STATE_DIR}/fault-soak-${PORT}.pid"
-printf '%s\n' "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.runid"
-# Provisional identity (pid + run-id); starttime filled after health + proc_starttime.
-
 # /proc/<pid>/stat starttime after final ')' (field 20 1-indexed) — safe with spaces in comm.
 proc_starttime() {
   local pid="$1"
@@ -132,6 +125,19 @@ print(after[19] if len(after) > 19 else "")
 PY
 }
 
+echo "==> starting rearm-server (fork_scale=true min=1 max=6) run_id=${RUN_ID} on ${REARM_HTTP_ADDR}"
+"${BIN}" >"${LOG}" 2>&1 &
+SERVER_PID=$!
+printf '%s\n' "${SERVER_PID}" >"${STATE_DIR}/fault-soak-${PORT}.pid"
+printf '%s\n' "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.runid"
+# Identity ASAP after spawn (pid run_id starttime) so early fail cleanup is scoped.
+BOOT_ST="$(proc_starttime "${SERVER_PID}" || true)"
+if [[ -n "${BOOT_ST}" ]]; then
+  printf '%s %s %s\n' "${SERVER_PID}" "${RUN_ID}" "${BOOT_ST}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
+else
+  printf '%s %s\n' "${SERVER_PID}" "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
+fi
+
 ready=0
 for _ in $(seq 1 100); do
   if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
@@ -145,9 +151,9 @@ for _ in $(seq 1 100); do
 done
 [[ "${ready}" -eq 1 ]] || fail_keep "health timeout"
 
+# Refresh starttime after health (same PID; rewrite if readable).
 BOOT_ST="$(proc_starttime "${SERVER_PID}" || true)"
 [[ -n "${BOOT_ST}" ]] || fail_keep "could not read server starttime after health"
-# Identity: pid run_id starttime — kill-fi requires starttime change or /proc gone.
 printf '%s %s %s\n' "${SERVER_PID}" "${RUN_ID}" "${BOOT_ST}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
 
 fetch_metrics() {
