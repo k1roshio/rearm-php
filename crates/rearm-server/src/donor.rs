@@ -1486,8 +1486,13 @@ impl DonorHandle {
         self.epoch_cancelling.store(true, Ordering::SeqCst);
     }
 
-    /// Observability for conflict/capacity with pending retained (separate from actual loss).
-    fn note_warm_conflict_fence(&self, operation_id: &str, epoch: u64, reason: &'static str) {
+    /// Observability when handoff fails but pending (or ledger) still owns the obligation.
+    fn note_warm_conflict_retained(
+        &self,
+        operation_id: &str,
+        epoch: u64,
+        reason: &'static str,
+    ) {
         self.forget_handoff_rejected
             .fetch_add(1, Ordering::Relaxed);
         warn!(
@@ -1495,7 +1500,24 @@ impl DonorHandle {
             epoch,
             %reason,
             handoff_rejected = self.forget_handoff_rejected.load(Ordering::Relaxed),
-            "FORGET handoff rejected; pending retained, warm admission fenced (not forget_dropped)"
+            "FORGET handoff rejected; obligation retained, warm admission fenced (not forget_dropped)"
+        );
+    }
+
+    /// Handoff failed with no pending/ledger owner for the new entry — actual loss + fence.
+    fn note_warm_conflict_orphan_loss(
+        &self,
+        operation_id: &str,
+        epoch: u64,
+        reason: &'static str,
+    ) {
+        self.forget_dropped.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            %operation_id,
+            epoch,
+            %reason,
+            forget_dropped = self.forget_dropped.load(Ordering::Relaxed),
+            "FORGET handoff rejected without owner; counted as actual loss, warm admission fenced"
         );
     }
 
@@ -1553,22 +1575,17 @@ impl DonorHandle {
                 reason @ ("reservation_epoch_mismatch" | "fork_key_conflict" | "capacity"),
             )) => {
                 // Keep pending; fence before unlock so admission cannot race past.
-                // capacity with retained pending is not forget_dropped (no actual loss).
                 self.raise_warm_conflict_fence();
                 drop(pending);
                 drop(book);
-                self.note_warm_conflict_fence(operation_id, epoch, reason);
+                self.note_warm_conflict_retained(operation_id, epoch, reason);
             }
             Err((_e, reason)) => {
-                // Keep pending — obligation not transferred.
-                self.forget_dropped.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    %operation_id,
-                    epoch,
-                    %reason,
-                    depth = book.depth(),
-                    "forget obligation rejected during transfer (pending retained)"
-                );
+                // Keep pending — not actual loss.
+                self.raise_warm_conflict_fence();
+                drop(pending);
+                drop(book);
+                self.note_warm_conflict_retained(operation_id, epoch, reason);
             }
         }
     }
@@ -1608,19 +1625,15 @@ impl DonorHandle {
                 _e,
                 reason @ ("reservation_epoch_mismatch" | "fork_key_conflict" | "capacity"),
             )) => {
+                // Book-only path: no pending owner — discarded entry is actual loss.
                 self.raise_warm_conflict_fence();
                 drop(book);
-                self.note_warm_conflict_fence(&operation_id, epoch, reason);
+                self.note_warm_conflict_orphan_loss(&operation_id, epoch, reason);
             }
             Err((_e, reason)) => {
-                self.forget_dropped.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    %operation_id,
-                    epoch,
-                    %reason,
-                    depth = book.depth(),
-                    "forget obligation rejected (counted)"
-                );
+                self.raise_warm_conflict_fence();
+                drop(book);
+                self.note_warm_conflict_orphan_loss(&operation_id, epoch, reason);
             }
         }
     }
@@ -3115,14 +3128,16 @@ impl DonorHandle {
                 self.raise_warm_conflict_fence();
                 drop(pending);
                 drop(book);
-                self.note_warm_conflict_fence(operation_id, forget_epoch, reason);
+                self.note_warm_conflict_retained(operation_id, forget_epoch, reason);
                 Err(anyhow!(
                     "forget handoff {reason} on commit op={operation_id}; pending retained, warm fenced"
                 ))
             }
             Err((_e, reason)) => {
-                self.forget_dropped.fetch_add(1, Ordering::Relaxed);
-                warn!(%operation_id, %reason, "commit forget rejected (pending retained)");
+                self.raise_warm_conflict_fence();
+                drop(pending);
+                drop(book);
+                self.note_warm_conflict_retained(operation_id, forget_epoch, reason);
                 Err(anyhow!(
                     "forget handoff rejected ({reason}) on commit op={operation_id}; pending retained"
                 ))
@@ -3255,14 +3270,16 @@ impl DonorHandle {
                     self.raise_warm_conflict_fence();
                     drop(pending);
                     drop(book);
-                    self.note_warm_conflict_fence(operation_id, forget_epoch, reason);
+                    self.note_warm_conflict_retained(operation_id, forget_epoch, reason);
                     return Err(anyhow!(
                         "forget handoff {reason} on abort op={operation_id}; pending retained, warm fenced"
                     ));
                 }
                 Err((_e, reason)) => {
-                    self.forget_dropped.fetch_add(1, Ordering::Relaxed);
-                    warn!(%operation_id, %reason, "abort forget rejected (pending retained)");
+                    self.raise_warm_conflict_fence();
+                    drop(pending);
+                    drop(book);
+                    self.note_warm_conflict_retained(operation_id, forget_epoch, reason);
                     return Err(anyhow!(
                         "forget handoff rejected ({reason}) on abort op={operation_id}; pending retained"
                     ));
