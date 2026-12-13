@@ -65,8 +65,8 @@ if [[ -d "${STATE_DIR}" ]]; then
       fi
     fi
     # Bounded wait after signal — /proc may linger briefly during exit/reap.
-    # Separate read success from marker absence: -r alone is racy; empty/failed
-    # read while /proc exists = unresolved (not clean death).
+    # Distinguish: /proc gone = dead; successful non-empty env without marker =
+    # identity reuse/cleared; empty env / read error / grep error / zombie = unresolved.
     dead=0
     unresolved_identity=0
     for _ in $(seq 1 50); do
@@ -74,31 +74,55 @@ if [[ -d "${STATE_DIR}" ]]; then
         dead=1
         break
       fi
+      # Zombie still listed in /proc is not proof of reap for cleanup purposes.
+      if [[ -r "/proc/${pid}/stat" ]]; then
+        # comm may contain spaces/parens; state is first field after final ')'.
+        stat_tail="$(sed 's/.*) //' "/proc/${pid}/stat" 2>/dev/null || true)"
+        state="${stat_tail%% *}"
+        if [[ "${state}" == "Z" ]]; then
+          unresolved_identity=1
+          sleep 0.1
+          continue
+        fi
+      fi
       env_file="/proc/${pid}/environ"
       if [[ ! -r "${env_file}" ]]; then
         unresolved_identity=1
         sleep 0.1
         continue
       fi
-      # Capture read outcome separately from grep miss (pipefail + SIGPIPE safe).
       env_dump=""
       if ! env_dump="$(tr '\0' '\n' <"${env_file}" 2>/dev/null)"; then
         unresolved_identity=1
         sleep 0.1
         continue
       fi
+      if [[ -z "${env_dump}" ]]; then
+        # Empty environ while /proc exists ≠ proven death (zombie/empty env).
+        unresolved_identity=1
+        sleep 0.1
+        continue
+      fi
       unresolved_identity=0
-      if ! printf '%s\n' "${env_dump}" | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
-        # Successful read without our marker — reaped/reused for this run-id.
+      grep_rc=0
+      printf '%s\n' "${env_dump}" | grep -Fqx "REARM_FI_RUN_ID=${run_id}" || grep_rc=$?
+      if [[ "${grep_rc}" -eq 0 ]]; then
+        sleep 0.1
+        continue
+      elif [[ "${grep_rc}" -eq 1 ]]; then
+        # Successful non-empty read without our marker — reuse/cleared for this run.
         dead=1
         break
+      else
+        unresolved_identity=1
+        sleep 0.1
+        continue
       fi
-      sleep 0.1
     done
     if [[ "${dead}" -ne 1 ]]; then
       if [[ "${unresolved_identity}" -eq 1 ]]; then
-        echo "unresolved cleanup pid=${pid}: /proc live but environ unreadable" >&2
-        echo "environ_unreadable ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
+        echo "unresolved cleanup pid=${pid}: /proc live but identity not proven dead" >&2
+        echo "identity_unresolved ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
       else
         echo "unresolved cleanup pid=${pid} still live after TERM/KILL wait" >&2
         echo "still_alive ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
