@@ -1887,6 +1887,7 @@ impl PoolSet {
             "fork_ops": fork_ops,
             "fork_fallbacks": fork_fallbacks,
             "forget_dropped": ctrl.as_ref().map(|c| c.forget_dropped).unwrap_or(0),
+            "forget_handoff_rejected": ctrl.as_ref().map(|c| c.forget_handoff_rejected).unwrap_or(0),
             "recover_failures": ctrl.as_ref().map(|c| c.recover_failures).unwrap_or(0),
             "recover_attempts": ctrl.as_ref().map(|c| c.recover_attempts).unwrap_or(0),
             "forget_pending": ctrl.as_ref().map(|c| c.forget_queued + c.forget_inflight).unwrap_or(0),

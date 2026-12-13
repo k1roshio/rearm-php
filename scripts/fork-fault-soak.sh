@@ -131,10 +131,11 @@ SERVER_PID=$!
 printf '%s\n' "${SERVER_PID}" >"${STATE_DIR}/fault-soak-${PORT}.pid"
 printf '%s\n' "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.runid"
 # Identity ASAP after spawn (pid run_id starttime) so early fail cleanup is scoped.
-BOOT_ST="$(proc_starttime "${SERVER_PID}" || true)"
-if [[ -n "${BOOT_ST}" ]]; then
-  printf '%s %s %s\n' "${SERVER_PID}" "${RUN_ID}" "${BOOT_ST}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
+SPAWN_ST="$(proc_starttime "${SERVER_PID}" || true)"
+if [[ -n "${SPAWN_ST}" ]]; then
+  printf '%s %s %s\n' "${SERVER_PID}" "${RUN_ID}" "${SPAWN_ST}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
 else
+  # Provisional: no starttime yet — not a strict proof identity.
   printf '%s %s\n' "${SERVER_PID}" "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
 fi
 
@@ -142,6 +143,13 @@ ready=0
 for _ in $(seq 1 100); do
   if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
     fail_keep "server died during boot"
+  fi
+  # Health must be our spawned PID (not a stranger on the port).
+  if [[ -n "${SPAWN_ST}" ]]; then
+    cur_st="$(proc_starttime "${SERVER_PID}" || true)"
+    if [[ -n "${cur_st}" && "${cur_st}" != "${SPAWN_ST}" ]]; then
+      fail_keep "PID reuse during boot: spawn_st=${SPAWN_ST} now=${cur_st}"
+    fi
   fi
   if curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
     ready=1
@@ -151,10 +159,18 @@ for _ in $(seq 1 100); do
 done
 [[ "${ready}" -eq 1 ]] || fail_keep "health timeout"
 
-# Refresh starttime after health (same PID; rewrite if readable).
-BOOT_ST="$(proc_starttime "${SERVER_PID}" || true)"
-[[ -n "${BOOT_ST}" ]] || fail_keep "could not read server starttime after health"
-printf '%s %s %s\n' "${SERVER_PID}" "${RUN_ID}" "${BOOT_ST}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
+# Post-health: compare starttime; never silently rebind identity to a new process.
+POST_ST="$(proc_starttime "${SERVER_PID}" || true)"
+[[ -n "${POST_ST}" ]] || fail_keep "could not read server starttime after health"
+if [[ -n "${SPAWN_ST}" ]]; then
+  if [[ "${POST_ST}" != "${SPAWN_ST}" ]]; then
+    fail_keep "starttime changed after health (PID reuse?): spawn=${SPAWN_ST} post=${POST_ST}"
+  fi
+  # Keep spawn identity unchanged (already has matching starttime).
+else
+  # Upgrade provisional identity now that starttime is known.
+  printf '%s %s %s\n' "${SERVER_PID}" "${RUN_ID}" "${POST_ST}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
+fi
 
 fetch_metrics() {
   curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/metrics" >"${METRICS_JSON}"

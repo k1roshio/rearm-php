@@ -79,7 +79,15 @@ if [[ -d "${STATE_DIR}" ]]; then
     fi
     exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
     cmd="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
-    if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
+    env_pre=""
+    if ! env_pre="$(tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null)"; then
+      echo "FAIL-CLOSED skip kill pid=${pid}: environ unreadable before signal" >&2
+      echo "environ_unreadable_pre ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+      continue
+    fi
+    grep_pre=0
+    grep -Fqx "REARM_FI_RUN_ID=${run_id}" <<<"${env_pre}" || grep_pre=$?
+    if [[ "${grep_pre}" -ne 0 ]]; then
       echo "FAIL-CLOSED skip kill pid=${pid}: run-id not in environ" >&2
       echo "runid_environ_miss ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
       continue
@@ -95,22 +103,44 @@ if [[ -d "${STATE_DIR}" ]]; then
       sleep 0.1
     done
     if [[ -e "/proc/${pid}" ]]; then
-      # Re-check starttime before KILL (reuse between TERM and KILL).
+      # Re-check starttime before KILL — same fail-closed rules as pre-TERM.
       if [[ -n "${expect_starttime}" ]]; then
-        if [[ -r "/proc/${pid}/stat" ]] && mid_tail="$(sed 's/.*) //' "/proc/${pid}/stat" 2>/dev/null)"; then
-          # shellcheck disable=SC2206
-          mid_fields=(${mid_tail})
-          mid_st="${mid_fields[19]:-}"
-          if [[ -n "${mid_st}" && "${mid_st}" != "${expect_starttime}" ]]; then
-            echo "FAIL-CLOSED skip SIGKILL pid=${pid}: starttime changed after TERM (reuse)" >&2
-            echo "starttime_reuse_mid ${pid}" >>"${STATE_DIR}/kill-fi.errors"
-            rm -f "${f}" "${base}.runid" "${base}.identity"
-            continue
-          fi
+        if [[ ! -r "/proc/${pid}/stat" ]]; then
+          echo "FAIL-CLOSED skip SIGKILL pid=${pid}: /proc/stat unreadable after TERM" >&2
+          echo "stat_unreadable_mid ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+          # Keep metadata — unresolved, do not signal.
+          continue
+        fi
+        if ! mid_tail="$(sed 's/.*) //' "/proc/${pid}/stat" 2>/dev/null)"; then
+          echo "FAIL-CLOSED skip SIGKILL pid=${pid}: failed to parse /proc/stat after TERM" >&2
+          echo "stat_parse_mid ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+          continue
+        fi
+        # shellcheck disable=SC2206
+        mid_fields=(${mid_tail})
+        mid_st="${mid_fields[19]:-}"
+        if [[ -z "${mid_st}" || ! "${mid_st}" =~ ^[0-9]+$ ]]; then
+          echo "FAIL-CLOSED skip SIGKILL pid=${pid}: missing numeric starttime after TERM" >&2
+          echo "starttime_missing_mid ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+          continue
+        fi
+        if [[ "${mid_st}" != "${expect_starttime}" ]]; then
+          echo "FAIL-CLOSED skip SIGKILL pid=${pid}: starttime changed after TERM (reuse)" >&2
+          echo "starttime_reuse_mid ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+          rm -f "${f}" "${base}.runid" "${base}.identity"
+          continue
         fi
       fi
       exe2="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
-      if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
+      env2=""
+      if ! env2="$(tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null)"; then
+        echo "FAIL-CLOSED skip SIGKILL pid=${pid}: environ unreadable after TERM" >&2
+        echo "environ_unreadable_mid ${pid}" >>"${STATE_DIR}/kill-fi.errors"
+        continue
+      fi
+      grep_rc=0
+      grep -Fqx "REARM_FI_RUN_ID=${run_id}" <<<"${env2}" || grep_rc=$?
+      if [[ "${grep_rc}" -ne 0 ]]; then
         echo "FAIL-CLOSED skip SIGKILL pid=${pid}: run-id lost (possible reuse)" >&2
         echo "runid_lost_before_kill ${pid}" >>"${STATE_DIR}/kill-fi.errors"
       elif [[ "${exe2}" == "${BIN_HINT}" ]] || [[ "${exe2}" == *rearm-server ]]; then

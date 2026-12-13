@@ -38,7 +38,10 @@ pub struct ForkControlMetrics {
     pub forget_queued: usize,
     pub forget_inflight: usize,
     pub forget_high_water: usize,
+    /// Actual FORGET obligation loss (exhausted / proven drop / capacity without ownership).
     pub forget_dropped: u64,
+    /// Handoff conflict/capacity with pending retained (not an actual loss).
+    pub forget_handoff_rejected: u64,
     pub recover_failures: u32,
     pub recover_attempts: u64,
     pub epoch_cancelling: bool,
@@ -966,8 +969,10 @@ pub struct DonorHandle {
     recover_not_before: Arc<StdMutex<Option<Instant>>>,
     /// Single-flight Healthy/Degraded/Recovering/Stopping/Stopped.
     lifecycle: Arc<Mutex<Lifecycle>>,
-    /// FORGET entries dropped after exhaustion / capacity / epoch retire (metrics).
+    /// FORGET entries dropped after exhaustion / epoch retire (actual loss only).
     forget_dropped: Arc<AtomicU64>,
+    /// Ledger handoff conflict/capacity while pending retained (fence, not loss).
+    forget_handoff_rejected: Arc<AtomicU64>,
     /// Cooperative cancel for live fork_into during dead-epoch retirement (not full shutdown).
     epoch_cancelling: Arc<AtomicBool>,
     /// Set by RecoveringGuard::Drop when lifecycle lock was contended; next lock heals.
@@ -1166,6 +1171,7 @@ impl DonorHandle {
                 shutdown_result: None,
             })),
             forget_dropped: Arc::new(AtomicU64::new(0)),
+            forget_handoff_rejected: Arc::new(AtomicU64::new(0)),
             epoch_cancelling: Arc::new(AtomicBool::new(false)),
             recover_heal: Arc::new(AtomicBool::new(false)),
             recover_heal_gen: Arc::new(AtomicU64::new(0)),
@@ -1473,18 +1479,23 @@ impl DonorHandle {
     }
 
     /// Raise warm-admission fence under the held book mutex (before unlock).
-    /// Logging happens after locks are dropped.
+    /// Does **not** increment `forget_dropped` — retained pending is not actual loss.
+    /// Logging / handoff_rejected counter happen after locks are dropped via
+    /// [`Self::note_warm_conflict_fence`].
     fn raise_warm_conflict_fence(&self) {
         self.epoch_cancelling.store(true, Ordering::SeqCst);
-        self.forget_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn log_warm_conflict_fence(operation_id: &str, epoch: u64, reason: &'static str) {
+    /// Observability for conflict/capacity with pending retained (separate from actual loss).
+    fn note_warm_conflict_fence(&self, operation_id: &str, epoch: u64, reason: &'static str) {
+        self.forget_handoff_rejected
+            .fetch_add(1, Ordering::Relaxed);
         warn!(
             %operation_id,
             epoch,
             %reason,
-            "FORGET ForkKey conflict; original ledger row kept, warm admission fenced"
+            handoff_rejected = self.forget_handoff_rejected.load(Ordering::Relaxed),
+            "FORGET handoff rejected; pending retained, warm admission fenced (not forget_dropped)"
         );
     }
 
@@ -1546,7 +1557,7 @@ impl DonorHandle {
                 self.raise_warm_conflict_fence();
                 drop(pending);
                 drop(book);
-                Self::log_warm_conflict_fence(operation_id, epoch, reason);
+                self.note_warm_conflict_fence(operation_id, epoch, reason);
             }
             Err((_e, reason)) => {
                 // Keep pending — obligation not transferred.
@@ -1599,7 +1610,7 @@ impl DonorHandle {
             )) => {
                 self.raise_warm_conflict_fence();
                 drop(book);
-                Self::log_warm_conflict_fence(&operation_id, epoch, reason);
+                self.note_warm_conflict_fence(&operation_id, epoch, reason);
             }
             Err((_e, reason)) => {
                 self.forget_dropped.fetch_add(1, Ordering::Relaxed);
@@ -2280,6 +2291,10 @@ impl DonorHandle {
         self.forget_dropped.load(Ordering::Relaxed)
     }
 
+    pub fn forget_handoff_rejected(&self) -> u64 {
+        self.forget_handoff_rejected.load(Ordering::Relaxed)
+    }
+
     pub fn recover_failures(&self) -> u32 {
         self.recover_failures.load(Ordering::Relaxed)
     }
@@ -2338,6 +2353,7 @@ impl DonorHandle {
             forget_inflight,
             forget_high_water: forget_hwm,
             forget_dropped: self.forget_dropped(),
+            forget_handoff_rejected: self.forget_handoff_rejected(),
             recover_failures: self.recover_failures(),
             recover_attempts: self.recover_attempts(),
             epoch_cancelling: self.epoch_cancelling.load(Ordering::Relaxed),
@@ -3099,7 +3115,7 @@ impl DonorHandle {
                 self.raise_warm_conflict_fence();
                 drop(pending);
                 drop(book);
-                Self::log_warm_conflict_fence(operation_id, forget_epoch, reason);
+                self.note_warm_conflict_fence(operation_id, forget_epoch, reason);
                 Err(anyhow!(
                     "forget handoff {reason} on commit op={operation_id}; pending retained, warm fenced"
                 ))
@@ -3239,7 +3255,7 @@ impl DonorHandle {
                     self.raise_warm_conflict_fence();
                     drop(pending);
                     drop(book);
-                    Self::log_warm_conflict_fence(operation_id, forget_epoch, reason);
+                    self.note_warm_conflict_fence(operation_id, forget_epoch, reason);
                     return Err(anyhow!(
                         "forget handoff {reason} on abort op={operation_id}; pending retained, warm fenced"
                     ));
