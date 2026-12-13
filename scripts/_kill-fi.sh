@@ -65,8 +65,8 @@ if [[ -d "${STATE_DIR}" ]]; then
       fi
     fi
     # Bounded wait after signal — /proc may linger briefly during exit/reap.
-    # Unreadable environ ≠ dead (permission/race); only /proc gone or readable
-    # environ without our run-id counts as cleared for this run.
+    # Separate read success from marker absence: -r alone is racy; empty/failed
+    # read while /proc exists = unresolved (not clean death).
     dead=0
     unresolved_identity=0
     for _ in $(seq 1 50); do
@@ -74,14 +74,22 @@ if [[ -d "${STATE_DIR}" ]]; then
         dead=1
         break
       fi
-      if [[ ! -r "/proc/${pid}/environ" ]]; then
+      env_file="/proc/${pid}/environ"
+      if [[ ! -r "${env_file}" ]]; then
+        unresolved_identity=1
+        sleep 0.1
+        continue
+      fi
+      # Capture read outcome separately from grep miss (pipefail + SIGPIPE safe).
+      env_dump=""
+      if ! env_dump="$(tr '\0' '\n' <"${env_file}" 2>/dev/null)"; then
         unresolved_identity=1
         sleep 0.1
         continue
       fi
       unresolved_identity=0
-      if ! tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
-        # Readable identity without our marker — reaped/reused for this run-id.
+      if ! printf '%s\n' "${env_dump}" | grep -Fqx "REARM_FI_RUN_ID=${run_id}"; then
+        # Successful read without our marker — reaped/reused for this run-id.
         dead=1
         break
       fi
@@ -95,7 +103,7 @@ if [[ -d "${STATE_DIR}" ]]; then
         echo "unresolved cleanup pid=${pid} still live after TERM/KILL wait" >&2
         echo "still_alive ${pid} ${run_id}" >>"${STATE_DIR}/kill-fi.errors"
       fi
-      # Keep metadata as failure evidence.
+      # Keep metadata as failure evidence — never delete on unresolved.
       continue
     fi
     rm -f "${f}" "${base}.runid" "${base}.identity"

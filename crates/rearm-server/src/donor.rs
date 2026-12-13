@@ -325,7 +325,10 @@ impl ForgetBook {
             }
             None => false,
         };
-        if self.deferred.contains_key(&op) {
+        if let Some(prev) = self.deferred.get(&op) {
+            if prev.epoch != entry.epoch {
+                return Err((entry, "fork_key_conflict"));
+            }
             self.deferred.insert(op, entry);
             return Ok(());
         }
@@ -366,14 +369,20 @@ impl ForgetBook {
 
     /// Enqueue converting a prior reservation/deferred, or consuming a free slot.
     /// Mismatch converts Reserved→Deferred (same CAP unit), never double-counts.
+    /// Existing ledger rows are matched by (op, epoch); conflict keeps the original.
     fn try_enqueue(&mut self, entry: ForgetEntry) -> Result<(), (ForgetEntry, &'static str)> {
+        let op = entry.operation_id.clone();
         if self.epoch_proven_retired(entry.epoch) {
-            self.reserved.remove(&entry.operation_id);
-            self.deferred.remove(&entry.operation_id);
+            // Clear only matching-epoch obligations — never wipe a live other-epoch row.
+            if self.reserved.get(&op).copied() == Some(entry.epoch) {
+                self.reserved.remove(&op);
+            }
+            if self.deferred.get(&op).is_some_and(|e| e.epoch == entry.epoch) {
+                self.deferred.remove(&op);
+            }
             return Err((entry, "epoch_retired"));
         }
         if self.active_epoch != Some(entry.epoch) {
-            let op = entry.operation_id.clone();
             let epoch = entry.epoch;
             self.defer_entry(entry)?;
             // Deferred succeeds as retention — callers treat this as soft Err for wake/logging.
@@ -387,20 +396,41 @@ impl ForgetBook {
                 "epoch_mismatch_deferred",
             ));
         }
-        if let Some(ep) = self.reserved.get(&entry.operation_id).copied() {
-            if ep != entry.epoch {
-                // Keep original reservation; do not rewrite ownership via deferred.
+        let had_reserved = match self.reserved.get(&op).copied() {
+            Some(ep) if ep == entry.epoch => {
+                self.reserved.remove(&op);
+                true
+            }
+            Some(_) => {
                 return Err((entry, "reservation_epoch_mismatch"));
             }
+            None => false,
+        };
+        let had_deferred = match self.deferred.get(&op) {
+            Some(e) if e.epoch == entry.epoch => {
+                self.deferred.remove(&op);
+                true
+            }
+            Some(_) => {
+                return Err((entry, "fork_key_conflict"));
+            }
+            None => false,
+        };
+        if let Some(e) = self.inflight.get(&op) {
+            return if e.epoch == entry.epoch {
+                Ok(())
+            } else {
+                Err((entry, "fork_key_conflict"))
+            };
         }
-        let had_token = self.reserved.remove(&entry.operation_id).is_some()
-            || self.deferred.remove(&entry.operation_id).is_some();
-        if self.inflight.contains_key(&entry.operation_id)
-            || self.queue.iter().any(|e| e.operation_id == entry.operation_id)
-        {
-            return Ok(());
+        if let Some(e) = self.queue.iter().find(|e| e.operation_id == op) {
+            return if e.epoch == entry.epoch {
+                Ok(())
+            } else {
+                Err((entry, "fork_key_conflict"))
+            };
         }
-        if !had_token && self.depth() >= Self::CAP {
+        if !had_reserved && !had_deferred && self.depth() >= Self::CAP {
             return Err((entry, "capacity"));
         }
         self.queue.push_back(entry);
@@ -447,7 +477,9 @@ impl ForgetBook {
     }
 
     /// Retire wire epoch via local-gen watermark (never revivable).
-    /// Returns count of unique ops retired (exactly-once, no reserved+deferred double count).
+    /// Returns unique ops **actually removed** from queue/reserved/deferred.
+    /// Inflight is left for [`ForgetClaimGuard`] to account exactly once on
+    /// complete/cancel — never counted here (avoids double `forget_dropped`).
     fn retire_epoch(&mut self, retired: u64) -> usize {
         let mut ops = HashSet::new();
         for e in &self.queue {
@@ -465,16 +497,10 @@ impl ForgetBook {
                 ops.insert(op.clone());
             }
         }
-        // Inflight with this epoch also counts once.
-        for (op, e) in &self.inflight {
-            if e.epoch == retired {
-                ops.insert(op.clone());
-            }
-        }
         self.queue.retain(|e| e.epoch != retired);
         self.reserved.retain(|_, ep| *ep != retired);
         self.deferred.retain(|_, e| e.epoch != retired);
-        // Inflight stays until guard observes watermark; do not remove here.
+        // Inflight stays until guard observes watermark; guard accounts the drop.
         if let Some(g) = self.gen_of(retired) {
             self.retired_before_gen = self.retired_before_gen.max(g.saturating_add(1));
         }
@@ -542,7 +568,7 @@ impl ForgetClaimGuard {
             let mut book = self.book.lock().unwrap_or_else(|err| err.into_inner());
             book.inflight.remove(&e.operation_id);
             if !book.epoch_live(entry_epoch) {
-                // Already counted by retire_epoch (queue) or counted once here (inflight).
+                // Inflight was not counted by retire_epoch — account once here.
                 self.forget_dropped.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     op = %e.operation_id,
@@ -573,6 +599,7 @@ impl Drop for ForgetClaimGuard {
             return;
         }
         // Same mutex as retire_epoch — no TOCTOU with donor_epoch Atomic.
+        // Inflight was not counted by retire_epoch — account once here.
         if !book.epoch_live(entry_epoch) {
             self.forget_dropped.fetch_add(1, Ordering::Relaxed);
             warn!(
@@ -1328,6 +1355,18 @@ impl DonorHandle {
         }
     }
 
+    /// Fail-closed: ledger ForkKey conflict — keep original row, fence warm admission.
+    fn fence_warm_on_ledger_conflict(&self, operation_id: &str, epoch: u64, reason: &'static str) {
+        self.epoch_cancelling.store(true, Ordering::SeqCst);
+        self.forget_dropped.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            %operation_id,
+            epoch,
+            %reason,
+            "FORGET ForkKey conflict; original ledger row kept, warm admission fenced"
+        );
+    }
+
     /// LOCK ORDER (invariant): `forget_book` then `pending`. Never reverse — ABBA with admission.
     /// Atomically remove pending and convert reservation → queue/deferred/release.
     fn transfer_pending_to_forget(&self, operation_id: &str, epoch: u64, fork_sent: bool) {
@@ -1336,7 +1375,14 @@ impl DonorHandle {
         pending.remove(operation_id);
         if !fork_sent {
             book.release_reservation(operation_id);
-            book.deferred.remove(operation_id);
+            // Only clear deferred for this op when it matches the transfer epoch.
+            if book
+                .deferred
+                .get(operation_id)
+                .is_some_and(|e| e.epoch == epoch)
+            {
+                book.deferred.remove(operation_id);
+            }
             return;
         }
         let entry = ForgetEntry {
@@ -1358,6 +1404,11 @@ impl DonorHandle {
                     depth = book.depth(),
                     "forget deferred under book→pending transfer (obligation retained)"
                 );
+            }
+            Err((_e, reason @ ("reservation_epoch_mismatch" | "fork_key_conflict"))) => {
+                drop(pending);
+                drop(book);
+                self.fence_warm_on_ledger_conflict(operation_id, epoch, reason);
             }
             Err((_e, reason)) => {
                 self.forget_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1397,6 +1448,10 @@ impl DonorHandle {
                         depth = book.depth(),
                         "forget enqueue deferred: obligation retained"
                     );
+                }
+                "reservation_epoch_mismatch" | "fork_key_conflict" => {
+                    drop(book);
+                    self.fence_warm_on_ledger_conflict(&operation_id, epoch, reason);
                 }
                 _ => {
                     self.forget_dropped.fetch_add(1, Ordering::Relaxed);
@@ -2878,6 +2933,11 @@ impl DonorHandle {
             Err((_e, "epoch_mismatch_deferred")) => {
                 warn!(%operation_id, epoch = forget_epoch, "commit forget deferred");
             }
+            Err((_e, reason @ ("reservation_epoch_mismatch" | "fork_key_conflict"))) => {
+                drop(pending);
+                drop(book);
+                self.fence_warm_on_ledger_conflict(operation_id, forget_epoch, reason);
+            }
             Err((_e, reason)) => {
                 self.forget_dropped.fetch_add(1, Ordering::Relaxed);
                 warn!(%operation_id, %reason, "commit forget rejected");
@@ -2916,9 +2976,19 @@ impl DonorHandle {
                 "StaleCompletion: fork_op mismatch on NeverSent op={operation_id}"
             ));
         }
+        let never_epoch = pending
+            .get(operation_id)
+            .map(|p| p.epoch)
+            .unwrap_or(0);
         pending.remove(operation_id);
         book.release_reservation(operation_id);
-        book.deferred.remove(operation_id);
+        if book
+            .deferred
+            .get(operation_id)
+            .is_some_and(|e| e.epoch == never_epoch)
+        {
+            book.deferred.remove(operation_id);
+        }
         target.clear_failed_attach();
         Ok(())
     }
@@ -2985,6 +3055,11 @@ impl DonorHandle {
                 }
                 Err((_e, "epoch_mismatch_deferred")) => {
                     warn!(%operation_id, epoch = forget_epoch, "abort forget deferred");
+                }
+                Err((_e, reason @ ("reservation_epoch_mismatch" | "fork_key_conflict"))) => {
+                    drop(pending);
+                    drop(book);
+                    self.fence_warm_on_ledger_conflict(operation_id, forget_epoch, reason);
                 }
                 Err((_e, reason)) => {
                     self.forget_dropped.fetch_add(1, Ordering::Relaxed);
@@ -3228,23 +3303,29 @@ impl DonorHandle {
         }
     }
 
-    /// Publish Stopped exactly once. Lifecycle mutex is the sole linearization point —
-    /// never set a side-channel flag before the write (cancel between CAS and lock
-    /// would leave Stopping with no result).
-    async fn publish_shutdown_result_once(&self, result: ShutdownResult) {
-        let mut life = self.lifecycle.lock().await;
+    /// Write Stopped+result under an already-held lifecycle mutex. Returns true if
+    /// this call published (false if a prior publisher won).
+    fn apply_shutdown_result(life: &mut Lifecycle, result: ShutdownResult) -> bool {
         if life.shutdown_result.is_some() {
-            // Already published (owner or supervisor won the race).
             if life.phase != LifecyclePhase::Stopped {
                 life.phase = LifecyclePhase::Stopped;
             }
-            return;
+            return false;
         }
         life.phase = LifecyclePhase::Stopped;
         life.shutdown_result = Some(result);
         if let Some(n) = life.shutdown_done.take() {
             n.notify_waiters();
         }
+        true
+    }
+
+    /// Publish Stopped exactly once. Lifecycle mutex is the sole linearization point —
+    /// never set a side-channel flag before the write (cancel between CAS and lock
+    /// would leave Stopping with no result).
+    async fn publish_shutdown_result_once(&self, result: ShutdownResult) {
+        let mut life = self.lifecycle.lock().await;
+        let _ = Self::apply_shutdown_result(&mut life, result);
     }
 
     /// Owned shutdown body — returns result; caller/supervisor publishes exactly once.
@@ -3858,6 +3939,95 @@ mod tests {
     }
 
     #[test]
+    fn forget_retire_inflight_accounted_once_across_double_retire() {
+        let book = Arc::new(StdMutex::new(ForgetBook::default()));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let entry = ForgetEntry {
+            operation_id: "op-inflight".into(),
+            epoch: 9,
+            attempts: 0,
+            next_at: Instant::now(),
+        };
+        let mut retired_via_book = 0usize;
+        {
+            let mut b = book.lock().unwrap();
+            b.set_active_epoch(9).unwrap();
+            b.inflight
+                .insert(entry.operation_id.clone(), entry.clone());
+            // Inflight must not be counted by retire_epoch (guard owns the drop).
+            retired_via_book += b.retire_epoch(9);
+            retired_via_book += b.retire_epoch(9); // idempotent
+            assert_eq!(retired_via_book, 0);
+            assert!(b.inflight.contains_key("op-inflight"));
+        }
+        {
+            let _guard = ForgetClaimGuard::take(Arc::clone(&book), Arc::clone(&dropped), entry);
+        }
+        let book = book.lock().unwrap();
+        assert!(book.queue.is_empty());
+        assert!(book.inflight.is_empty());
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(retired_via_book + dropped.load(Ordering::Relaxed) as usize, 1);
+    }
+
+    #[test]
+    fn forget_deferred_epoch_conflict_keeps_original() {
+        let mut book = ForgetBook::default();
+        book.set_active_epoch(1).unwrap();
+        book.deferred.insert(
+            "op".into(),
+            ForgetEntry {
+                operation_id: "op".into(),
+                epoch: 1,
+                attempts: 0,
+                next_at: Instant::now(),
+            },
+        );
+        book.active_epoch = Some(2);
+        book.epoch_to_gen.insert(2, book.local_gen + 1);
+        book.local_gen += 1;
+        let err = book.defer_entry(ForgetEntry {
+            operation_id: "op".into(),
+            epoch: 2,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        assert!(matches!(err, Err((_, "fork_key_conflict"))));
+        assert_eq!(book.deferred.get("op").map(|e| e.epoch), Some(1));
+        assert_eq!(book.depth(), 1);
+
+        // Live enqueue against other-epoch deferred also conflicts.
+        book.active_epoch = Some(2);
+        let err = book.try_enqueue(ForgetEntry {
+            operation_id: "op".into(),
+            epoch: 2,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        assert!(matches!(err, Err((_, "fork_key_conflict"))));
+        assert_eq!(book.deferred.get("op").map(|e| e.epoch), Some(1));
+    }
+
+    #[test]
+    fn forget_retired_entry_does_not_wipe_live_reservation() {
+        let mut book = ForgetBook::default();
+        book.set_active_epoch(1).unwrap();
+        let _ = book.retire_epoch(1);
+        book.set_active_epoch(2).unwrap();
+        book.try_reserve("op", 2).unwrap();
+        // Attempt to enqueue a proven-retired epoch must not clear live reservation.
+        let err = book.try_enqueue(ForgetEntry {
+            operation_id: "op".into(),
+            epoch: 1,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        assert!(matches!(err, Err((_, "epoch_retired"))));
+        assert_eq!(book.reserved.get("op"), Some(&2));
+        assert_eq!(book.depth(), 1);
+    }
+
+    #[test]
     fn forget_claim_due_reports_drops_with_claim() {
         let mut book = ForgetBook::default();
         book.set_active_epoch(1).unwrap();
@@ -4108,5 +4278,61 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(book.depth(), ForgetBook::CAP);
         assert_eq!(book.high_water, ForgetBook::CAP);
+    }
+
+    #[tokio::test]
+    async fn shutdown_publish_survives_cancel_while_awaiting_lock() {
+        let life = Arc::new(Mutex::new(Lifecycle {
+            phase: LifecyclePhase::Stopping,
+            generation: 1,
+            shutdown_done: Some(Arc::new(Notify::new())),
+            shutdown_result: None,
+        }));
+        // Hold lock so owner publish blocks, then cancel owner before it writes.
+        let held = life.lock().await;
+        let life_owner = Arc::clone(&life);
+        let owner = tokio::spawn(async move {
+            let mut life = life_owner.lock().await;
+            let published = DonorHandle::apply_shutdown_result(
+                &mut life,
+                ShutdownResult {
+                    dirty: false,
+                    pending_ops: 0,
+                    forget_pending: 0,
+                },
+            );
+            assert!(published);
+        });
+        // Give owner time to park on the mutex, then abort (JoinError path).
+        tokio::task::yield_now().await;
+        owner.abort();
+        let join_err = owner.await.expect_err("owner must be cancelled");
+        assert!(join_err.is_cancelled());
+        drop(held);
+        // Supervisor publishes dirty exactly once after lock is free.
+        {
+            let mut life = life.lock().await;
+            assert!(life.shutdown_result.is_none());
+            assert!(DonorHandle::apply_shutdown_result(
+                &mut life,
+                ShutdownResult {
+                    dirty: true,
+                    pending_ops: usize::MAX,
+                    forget_pending: usize::MAX,
+                },
+            ));
+            assert_eq!(life.phase, LifecyclePhase::Stopped);
+            assert!(life.shutdown_result.as_ref().is_some_and(|r| r.dirty));
+            // Second publisher is a no-op.
+            assert!(!DonorHandle::apply_shutdown_result(
+                &mut life,
+                ShutdownResult {
+                    dirty: false,
+                    pending_ops: 0,
+                    forget_pending: 0,
+                },
+            ));
+            assert!(life.shutdown_result.as_ref().is_some_and(|r| r.dirty));
+        }
     }
 }
