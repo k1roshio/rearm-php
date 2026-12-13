@@ -1790,7 +1790,7 @@ impl DonorHandle {
     /// Monitor path: restore warm admission after degraded, via re-HELLO or new donor epoch.
     /// Single-flight across all pool monitors sharing this handle.
     pub async fn try_recover(&self) -> Result<bool> {
-        let recover_gen = {
+        let recover_gen = loop {
             let mut life = self.lifecycle.lock().await;
             // Heal before phase gate so a cancelled recovery cannot block the next.
             Self::apply_recover_heal(
@@ -1803,10 +1803,20 @@ impl DonorHandle {
                 LifecyclePhase::Stopping | LifecyclePhase::Stopped | LifecyclePhase::Recovering => {
                     return Ok(false);
                 }
-                LifecyclePhase::Healthy if self.is_effective() => {
+                LifecyclePhase::Healthy | LifecyclePhase::Degraded => {}
+            }
+            if matches!(life.phase, LifecyclePhase::Healthy) && self.is_effective() {
+                drop(life);
+                let alive = {
+                    let mut donor = self.inner.lock().await;
+                    donor.is_alive()
+                };
+                if alive {
                     return Ok(true);
                 }
-                LifecyclePhase::Healthy | LifecyclePhase::Degraded => {}
+                warn!("donor process dead while still admitted; starting replacement epoch");
+                self.effective.store(false, Ordering::Relaxed);
+                continue;
             }
             if self.shutting_down.load(Ordering::Relaxed) {
                 return Ok(false);
@@ -1843,7 +1853,7 @@ impl DonorHandle {
             }
 
             life.phase = LifecyclePhase::Recovering;
-            life.generation
+            break life.generation;
         };
         self.recover_attempts.fetch_add(1, Ordering::Relaxed);
         self.recover_heal.store(false, Ordering::SeqCst);
@@ -2010,14 +2020,42 @@ impl DonorHandle {
             let _ = self.reconcile_one(&op, &snap).await;
         }
         self.epoch_cancelling.store(false, Ordering::Relaxed);
-        if self.active_pending_count() > 0 || self.pending_ops() > 0 {
+        if self.active_pending_count() > 0 {
             return Err(anyhow!(
-                "dead-epoch finalize unresolved: active={} pending={} (block new epoch)",
+                "dead-epoch finalize unresolved: active={} (block new epoch)",
                 self.active_pending_count(),
-                self.pending_ops()
             ));
         }
+        // Abandoned DonorDeadUnresolved ops (no child PID) cannot be proven from
+        // a dead donor. Drop them so a replacement donor can install; slots stay
+        // quarantined until the monitor Empty's identity-less quarantine.
+        let leftover = self.drop_unprovable_dead_epoch_pending();
+        if leftover > 0 {
+            warn!(
+                leftover,
+                "dead-epoch leftover pending dropped (unprovable without child identity)"
+            );
+        }
         Ok(())
+    }
+
+    /// After owners quiesced and donor process is dead: drop Abandoned/Resolving
+    /// ops that will never get a remote proof (no child_pid, no remote death proof).
+    fn drop_unprovable_dead_epoch_pending(&self) -> usize {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let before = pending.len();
+        pending.retain(|op, snap| {
+            let keep = keep_dead_epoch_pending(snap);
+            if !keep {
+                warn!(
+                    %op,
+                    phase = ?snap.phase,
+                    "dropping unprovable dead-epoch pending (no child identity)"
+                );
+            }
+            keep
+        });
+        before.saturating_sub(pending.len())
     }
 
     async fn restart_donor_process(&self, recover_gen: u64) -> Result<()> {
@@ -2392,11 +2430,14 @@ impl DonorHandle {
                 anyhow!("fork refused: pool draining"),
             ));
         }
+        if target.quarantine_holds_no_identity() {
+            target.clear_failed_attach();
+        }
         if target.owns_process() {
             return Err(ForkError::new(
                 ForkOutcome::Unknown,
                 anyhow!(
-                    "fork refused: slot {} still owns a process/quarantine",
+                    "fork refused: slot {} still owns a process",
                     target.id
                 ),
             ));
@@ -3726,7 +3767,8 @@ impl std::error::Error for ForkError {
 
 /// Boot `target` via warm fork when donor is effective; otherwise cold spawn.
 ///
-/// Cold fallback runs **only** after AbortedReaped or NeverCreated.
+/// Cold fallback after AbortedReaped / NeverCreated, or after donor-death with
+/// no child identity (slot does not own a process).
 pub async fn start_worker(target: &mut Worker, donor: &Option<DonorHandle>) -> Result<()> {
     if let Some(donor) = donor {
         if donor.is_effective() {
@@ -3739,14 +3781,19 @@ pub async fn start_worker(target: &mut Worker, donor: &Option<DonorHandle>) -> R
                         err = %source,
                         "warm fork failed"
                     );
-                    if !outcome.allows_cold_fallback() || target.owns_process() {
+                    let donor_dead_safe_cold = matches!(outcome, ForkOutcome::DonorDeadUnresolved)
+                        && !target.owns_process();
+                    if (!outcome.allows_cold_fallback() && !donor_dead_safe_cold)
+                        || target.owns_process()
+                    {
                         return Err(anyhow!(
                             "warm fork outcome={outcome:?} refuses cold spawn: {source}"
                         ));
                     }
                     warn!(
                         worker = target.id,
-                        "warm fork aborted/reaped; falling back to cold spawn"
+                        ?outcome,
+                        "warm fork terminal/unprovable; falling back to cold spawn"
                     );
                     donor.record_fallback();
                 }
@@ -3754,6 +3801,15 @@ pub async fn start_worker(target: &mut Worker, donor: &Option<DonorHandle>) -> R
         }
     }
     target.start().await
+}
+
+/// Pending ops that still have a child identity or Active owner must survive
+/// donor death; identity-less Abandoned/Resolving ops never get a remote proof.
+fn keep_dead_epoch_pending(snap: &PendingFork) -> bool {
+    snap.child_pid.is_some()
+        || snap.local_reap_intent
+        || snap.death_proof.is_some()
+        || snap.phase == OpPhase::Active
 }
 
 #[cfg(test)]
@@ -3834,6 +3890,69 @@ mod tests {
         assert!(ForkOutcome::AbortedReaped.is_remote_reap_proof());
         assert!(ForkOutcome::NeverCreated.is_remote_reap_proof());
         assert!(!ForkOutcome::LocalReapRequired.is_remote_reap_proof());
+    }
+
+    fn sample_pending(
+        phase: OpPhase,
+        child_pid: Option<u32>,
+        local_reap_intent: bool,
+        death_proof: Option<ForkOutcome>,
+    ) -> PendingFork {
+        PendingFork {
+            operation_id: "op".into(),
+            slot_key: "worker:0".into(),
+            slot_generation: 1,
+            sock: "/tmp/x".into(),
+            fork_sent: true,
+            child_pid,
+            epoch: 1,
+            created_at: Instant::now(),
+            phase,
+            death_proof,
+            local_reap_intent,
+            next_retry_at: Instant::now(),
+            attempts: 0,
+        }
+    }
+
+    #[test]
+    fn dead_epoch_drops_identityless_abandoned_keeps_child_or_active() {
+        assert!(!keep_dead_epoch_pending(&sample_pending(
+            OpPhase::Abandoned,
+            None,
+            false,
+            None,
+        )));
+        assert!(!keep_dead_epoch_pending(&sample_pending(
+            OpPhase::Resolving,
+            None,
+            false,
+            None,
+        )));
+        assert!(keep_dead_epoch_pending(&sample_pending(
+            OpPhase::Abandoned,
+            Some(42),
+            false,
+            None,
+        )));
+        assert!(keep_dead_epoch_pending(&sample_pending(
+            OpPhase::Active,
+            None,
+            false,
+            None,
+        )));
+        assert!(keep_dead_epoch_pending(&sample_pending(
+            OpPhase::Abandoned,
+            None,
+            true,
+            None,
+        )));
+        assert!(keep_dead_epoch_pending(&sample_pending(
+            OpPhase::Abandoned,
+            None,
+            false,
+            Some(ForkOutcome::NeverCreated),
+        )));
     }
 
     #[test]

@@ -54,6 +54,8 @@ pub struct Worker {
     registration: Option<u64>,
     /// Set when SIGKILL failed; blocks restart until supervisor clears.
     quarantined: bool,
+    /// Donor-death unresolved with no child identity — Empty / cold spawn is safe.
+    release_without_identity: bool,
     /// Warm-fork op in flight (before pid/registration) — blocks Empty reuse.
     fork_resolving: bool,
     /// Active warm-fork operation id while resolving (supervisor token).
@@ -106,6 +108,7 @@ impl Worker {
             spawn_gate,
             registration: None,
             quarantined: false,
+            release_without_identity: false,
             fork_resolving: false,
             fork_op: None,
             remote_terminal: None,
@@ -140,14 +143,29 @@ impl Worker {
         Ok(())
     }
 
-    /// True when this slot still owns a live process or quarantine token.
+    /// True when this slot still owns a live process, pidfd registration, or an
+    /// in-flight fork whose child identity is not yet proven dead.
+    ///
+    /// A quarantine flag with **no** PID/registration must not occupy capacity
+    /// forever: donor-death unresolved ops quarantine the slot, then the
+    /// monitor must be able to Empty it for a replacement spawn.
     pub fn owns_process(&self) -> bool {
-        self.quarantined
-            || self.fork_resolving
-            || self.remote_terminal.is_some()
-            || self.registration.is_some()
+        let has_identity = self.registration.is_some()
             || self.child.is_some()
             || self.forked_pid.is_some()
+            || self.remote_terminal.is_some();
+        if has_identity {
+            return true;
+        }
+        if self.release_without_identity {
+            return false;
+        }
+        self.fork_resolving
+    }
+
+    /// Quarantine leftover with no process identity — safe to Empty / cold spawn.
+    pub fn quarantine_holds_no_identity(&self) -> bool {
+        self.quarantined && !self.owns_process()
     }
 
     /// Durable local mark for an in-flight warm-fork operation.
@@ -175,9 +193,12 @@ impl Worker {
     pub async fn start(&mut self) -> Result<()> {
         if self.owns_process() {
             return Err(anyhow!(
-                "spawn refused: slot {} still owns a process/quarantine",
+                "spawn refused: slot {} still owns a process",
                 self.id
             ));
+        }
+        if self.quarantine_holds_no_identity() {
+            self.clear_failed_attach();
         }
         let ticket = self
             .spawn_gate
@@ -420,6 +441,7 @@ impl Worker {
             self.processes.clear_if_generation(self.id, gen);
         }
         self.quarantined = false;
+        self.release_without_identity = false;
     }
 
     /// Begin LocalCleanupPending: keep op/gen proof across await cancellation.
@@ -519,6 +541,14 @@ impl Worker {
         }
         // Keep registration / forked_pid if present so force paths can still signal.
         self.quarantined = true;
+    }
+
+    /// Donor process gone, no child PID: keep quarantine until monitor/start
+    /// clears it, but do not pretend the slot still owns a process.
+    pub fn quarantine_donor_dead_unresolved(&mut self, op: Option<&str>) {
+        self.quarantine_failed_attach(op);
+        self.release_without_identity = true;
+        self.fork_resolving = false;
     }
 
     pub async fn cleanup_sock(&self) -> Result<()> {
@@ -684,6 +714,17 @@ impl Worker {
             return Err(err);
         }
         let Some(gen) = self.registration else {
+            if self.release_without_identity
+                && self.forked_pid.is_none()
+                && self.remote_terminal.is_none()
+            {
+                self.clear_failed_attach();
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::remove_file(&self.sock_path);
+                }
+                return Ok(());
+            }
             // Unresolved warm-fork / quarantine without registry: never pretend clean.
             if self.fork_resolving || self.quarantined || self.forked_pid.is_some() {
                 self.quarantined = true;
@@ -852,4 +893,41 @@ fn rss_mb_from_sysinfo(pid: u32) -> Option<u64> {
     sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
     let proc = sys.process(Pid::from_u32(pid))?;
     Some(proc.memory() / 1024 / 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::{ProcessRegistry, SpawnGate};
+    use std::path::PathBuf;
+
+    fn dummy_worker() -> Worker {
+        Worker::new(
+            0,
+            Path::new("/tmp"),
+            PathBuf::from("php"),
+            PathBuf::from("worker.php"),
+            PathBuf::from("/tmp"),
+            "worker",
+            Arc::new(ProcessRegistry::new(1)),
+            SpawnGate::new(),
+        )
+    }
+
+    #[test]
+    fn quarantine_without_identity_does_not_own_process() {
+        let mut w = dummy_worker();
+        w.quarantine_failed_attach(Some("op-unknown"));
+        assert!(w.is_quarantined());
+        assert!(w.owns_process(), "live-donor Unknown still owns the in-flight fork");
+        assert!(!w.quarantine_holds_no_identity());
+
+        w.quarantine_donor_dead_unresolved(Some("op-dead"));
+        assert!(w.is_quarantined());
+        assert!(!w.owns_process());
+        assert!(w.quarantine_holds_no_identity());
+        w.clear_failed_attach();
+        assert!(!w.is_quarantined());
+        assert!(!w.quarantine_holds_no_identity());
+    }
 }

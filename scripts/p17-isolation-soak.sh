@@ -431,32 +431,106 @@ phase_elastic() {
   pass_phase "$phase"
 }
 
+SOCK_DIR="${REARM_SOCK_DIR:-/tmp/rearm-p17-socks}"
+
+kill_one_worker_sock() {
+  local sock pid
+  shopt -s nullglob
+  for sock in "$SOCK_DIR"/worker-*.sock; do
+    pid=$(fuser "$sock" 2>/dev/null | tr -cs '0-9' ' ' | awk '{print $1}')
+    if [[ -n "${pid:-}" ]]; then
+      log "fault inject SIGKILL worker sock=$(basename "$sock") pid=$pid"
+      kill -9 "$pid" 2>/dev/null || true
+      return 0
+    fi
+  done
+  log "fault inject: no worker-*.sock PID found"
+  return 1
+}
+
+kill_donor_sock() {
+  local sock pid
+  shopt -s nullglob
+  for sock in "$SOCK_DIR"/donor-*.sock; do
+    pid=$(fuser "$sock" 2>/dev/null | tr -cs '0-9' ' ' | awk '{print $1}')
+    if [[ -n "${pid:-}" ]]; then
+      log "fault inject SIGKILL donor sock=$(basename "$sock") pid=$pid"
+      kill -9 "$pid" 2>/dev/null || true
+      return 0
+    fi
+  done
+  log "fault inject: no donor-*.sock PID found"
+  return 1
+}
+
+fault_recovered() {
+  local need_donor="$1"
+  curl -sf --max-time 3 "http://127.0.0.1:${PORT}/ping" >/dev/null || return 1
+  [[ "$need_donor" != "1" ]] && return 0
+  python3 - "$PORT" <<'PY'
+import json, sys, urllib.request
+port = sys.argv[1]
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/__rearm/metrics?format=json&reset_timing=0", timeout=3) as r:
+        d = json.load(r)
+except Exception:
+    sys.exit(1)
+donor = d.get("donor") or {}
+started = (d.get("totals") or {}).get("started") or 0
+ok = bool(donor.get("alive")) and int(started) >= 1
+sys.exit(0 if ok else 1)
+PY
+}
+
+wait_fault_recovery() {
+  local secs="$1" need_donor="$2"
+  local t=0
+  while (( t < secs )); do
+    if fault_recovered "$need_donor"; then
+      return 0
+    fi
+    sleep 1
+    t=$((t + 1))
+  done
+  return 1
+}
+
 phase_fault() {
   local secs="$FAULT_SECS"
   local phase=fault
   log "START $phase (${secs}s)"
   echo "elapsed,tag,fields" >"$OUT_ROOT/${phase}-samples.csv"
   start_server 4 8 || { fail_phase "$phase" "server start"; return 1; }
+  SOCK_DIR="${REARM_SOCK_DIR:-/tmp/rearm-p17-socks}"
   run_vegeta_bg "${phase}-load" /ping 200 "${secs}s"
-  local start elapsed injections=0 recover_fail=0
+  local start elapsed
+  local worker_injections=0 worker_recover_fail=0
+  local donor_injections=0 donor_recover_fail=0
   start=$(date +%s)
   while true; do
     elapsed=$(( $(date +%s) - start ))
     (( elapsed >= secs )) && break
-    # Every 3 minutes: kill one PHP worker child and expect recovery
-    if (( elapsed > 0 && elapsed % 180 < SAMPLE_EVERY )); then
-      local wpid
-      wpid=$(pgrep -f 'octane-driver-rearm/bin/worker.php' | head -1 || true)
-      if [[ -n "${wpid:-}" ]]; then
-        log "fault inject SIGKILL worker pid=$wpid"
-        kill -9 "$wpid" 2>/dev/null || true
-        injections=$((injections + 1))
-        sleep 5
-        if ! curl -sf --max-time 10 "http://127.0.0.1:${PORT}/ping" >/dev/null; then
-          recover_fail=$((recover_fail + 1))
-          log "recovery FAIL after kill"
+    # Every 3 minutes (skip multiples of 12m): SIGKILL one worker-*.sock only.
+    if (( elapsed > 0 && elapsed % 180 < SAMPLE_EVERY && elapsed % 720 >= SAMPLE_EVERY )); then
+      if kill_one_worker_sock; then
+        worker_injections=$((worker_injections + 1))
+        if wait_fault_recovery 15 0; then
+          log "worker-kill recovery OK"
         else
-          log "recovery OK"
+          worker_recover_fail=$((worker_recover_fail + 1))
+          log "worker-kill recovery FAIL"
+        fi
+      fi
+    fi
+    # Explicit donor-death: t=90s, then every 12 minutes.
+    if (( elapsed > 60 && elapsed % 720 >= 90 && elapsed % 720 < 90 + SAMPLE_EVERY )); then
+      if kill_donor_sock; then
+        donor_injections=$((donor_injections + 1))
+        if wait_fault_recovery 25 1; then
+          log "donor-death recovery OK (new donor + workers)"
+        else
+          donor_recover_fail=$((donor_recover_fail + 1))
+          log "donor-death recovery FAIL"
         fi
       fi
     fi
@@ -466,12 +540,16 @@ phase_fault() {
   wait_vegeta "${phase}-load"
   {
     echo "## fault"
-    echo "- duration_s: $secs injections=$injections recover_fail=$recover_fail"
+    echo "- duration_s: $secs worker_injections=$worker_injections worker_recover_fail=$worker_recover_fail donor_injections=$donor_injections donor_recover_fail=$donor_recover_fail"
     echo "- vegeta_success: $(vegeta_ok_ratio ${phase}-load)"
   } | tee -a "$SUMMARY"
   kill_server
-  (( recover_fail == 0 )) || { fail_phase "$phase" "recover_fail=$recover_fail"; return 1; }
-  (( injections >= 1 )) || { fail_phase "$phase" "no injections performed"; return 1; }
+  (( worker_recover_fail == 0 && donor_recover_fail == 0 )) || {
+    fail_phase "$phase" "worker_recover_fail=$worker_recover_fail donor_recover_fail=$donor_recover_fail"
+    return 1
+  }
+  (( worker_injections >= 1 )) || { fail_phase "$phase" "no worker injections performed"; return 1; }
+  (( donor_injections >= 1 )) || { fail_phase "$phase" "no donor-death injections performed"; return 1; }
   pass_phase "$phase"
 }
 

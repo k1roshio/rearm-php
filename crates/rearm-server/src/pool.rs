@@ -495,7 +495,11 @@ impl PoolInner {
             if worker.fork_op() != Some(op) {
                 return ApplyResult::StaleGeneration;
             }
-            worker.quarantine_failed_attach(Some(op));
+            if matches!(outcome, crate::donor::ForkOutcome::DonorDeadUnresolved) {
+                worker.quarantine_donor_dead_unresolved(Some(op));
+            } else {
+                worker.quarantine_failed_attach(Some(op));
+            }
             self.apply_worker_outcome(id, &worker);
             return ApplyResult::Retry;
         }
@@ -1383,7 +1387,11 @@ impl WorkerPool {
                 }
 
                 if let Some(donor) = &inner.donor {
-                    if !donor.is_effective() {
+                    let donor_dead = {
+                        let (_, alive, _) = donor.metrics_status().await;
+                        !alive || !donor.is_effective()
+                    };
+                    if donor_dead {
                         match donor.try_recover().await {
                             Ok(true) => {
                                 info!(pool = %inner.name, "donor warm capacity recovered");
@@ -1431,22 +1439,33 @@ impl WorkerPool {
                         continue;
                     }
                     if st == SlotState::Quarantined {
-                        // Retry reap/clear when possible; never spawn over quarantine.
+                        // Retry reap/clear when possible. Identity-less quarantine
+                        // (donor-death unresolved, no PID) must Empty so min-workers refill.
                         let Ok(mut worker) = slot.try_lock() else {
                             continue;
                         };
-                        if !worker.owns_process() {
+                        if worker.quarantine_holds_no_identity() {
+                            worker.clear_failed_attach();
                             inner
                                 .sched
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .set_empty(id);
+                            inner.signal_wake();
+                        } else if !worker.owns_process() {
+                            inner
+                                .sched
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .set_empty(id);
+                            inner.signal_wake();
                         } else if let Ok(()) = worker.force_kill_and_reap().await {
                             inner
                                 .sched
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .set_empty(id);
+                            inner.signal_wake();
                         }
                         continue;
                     }
@@ -2053,6 +2072,9 @@ async fn restart_worker(
     spawn_gate: &SpawnGate,
 ) -> Result<()> {
     worker.shutdown().await?;
+    if worker.quarantine_holds_no_identity() {
+        worker.clear_failed_attach();
+    }
     if worker.is_quarantined() || worker.owns_process() {
         return Err(anyhow!(
             "worker {} quarantined after incomplete kill; refusing restart",
