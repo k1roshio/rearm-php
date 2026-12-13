@@ -15,3 +15,7 @@ thiserror = { workspace = true }
 [[example]]
 name = "write_fixtures"
 path = "examples/write_fixtures.rs"
+
+[[example]]
+name = "msgpack_microbench"
+path = "examples/msgpack_microbench.rs"

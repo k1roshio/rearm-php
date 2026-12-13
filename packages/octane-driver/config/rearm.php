@@ -82,6 +82,40 @@ return [
         'defer_max_ms' => env('REARM_DEFER_MAX_MS', 300_000),
         'defer_chunk_ms' => env('REARM_DEFER_CHUNK_MS', 250),
 
+        /*
+        | Replace Octane Flush* listeners with Rearm fast-path equivalents
+        | (same semantics; skip work when state is already clean / never started).
+        */
+        'flush_fastpath' => env('REARM_OCTANE_FLUSH_FASTPATH', true),
+
+        /*
+        | Skip container make() for middleware classes known to lack terminate().
+        | Default off until P1.1c A/B proves a win; does not skip terminable middleware.
+        */
+        // Default off: TIMING=0 A/B showed wrap overhead ≥ resolve savings.
+        'terminate_fastpath' => env('REARM_OCTANE_TERMINATE_FASTPATH', false),
+
+        /*
+        | Collapse GiveNewApplicationInstanceTo* into one batched listener.
+        | Same bind order/semantics; fewer dispatcher invocations.
+        */
+        // Default off: P1.1d TIMING=0 A/B → NO_NET_WIN (within noise).
+        'give_new_batch' => env('REARM_OCTANE_GIVE_NEW_BATCH', false),
+
+        /*
+        | Hydration mode: false = Request::create(); true = direct Symfony→Illuminate
+        | from the pre-built server bag (skips Request::create URI re-parse).
+        */
+        // Default off: P1.2 TIMING=0 A/B (5×alt × 500/2000 × ping/json/mixed) → NO_NET_WIN.
+        'hydrate_direct' => env('REARM_OCTANE_HYDRATE_DIRECT', false),
+
+        /*
+        | IPC / path timing: 0=off, 1=aggregate stages, 2=+Octane listener detail.
+        | Sample percent applies only to level 2 (1–100).
+        */
+        'ipc_timing' => env('REARM_IPC_TIMING', 0),
+        'ipc_timing_sample_pct' => env('REARM_IPC_TIMING_SAMPLE_PCT', 100),
+
     ],
 
 ];

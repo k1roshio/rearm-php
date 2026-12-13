@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::donor::{start_worker, DonorHandle};
+use crate::ipc_timing::{self, Stage};
 use crate::process::{ProcessRegistry, SpawnGate};
 use crate::worker::Worker;
 use anyhow::{anyhow, Result};
@@ -1195,8 +1196,15 @@ impl WorkerPool {
                 return;
             }
 
+            let pool_t0 = std::time::Instant::now();
             let lease = match inner.acquire_lease(|| tx.is_closed()).await {
-                Ok(Some(lease)) => lease,
+                Ok(Some(lease)) => {
+                    ipc_timing::record(
+                        Stage::PoolAcquisition,
+                        pool_t0.elapsed().as_nanos() as u64,
+                    );
+                    lease
+                }
                 Ok(None) => return, // client gone while queued — do not burn a PHP slot
                 Err(err) => {
                     let _ = tx.send(Err(err));
@@ -1884,6 +1892,7 @@ impl PoolSet {
             "fork_scale": self.donor.is_some(),
             "effective_fork_scale": effective_fork,
             "startup_mode": startup_mode,
+            "ipc_timing": crate::ipc_timing::snapshot_json(),
             "fork_ops": fork_ops,
             "fork_fallbacks": fork_fallbacks,
             "forget_dropped": ctrl.as_ref().map(|c| c.forget_dropped).unwrap_or(0),

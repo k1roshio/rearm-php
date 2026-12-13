@@ -5,6 +5,7 @@ mod donor;
 mod handler;
 mod http1;
 mod http3;
+mod ipc_timing;
 mod multipart;
 mod pool;
 mod process;
@@ -36,6 +37,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    crate::ipc_timing::init_from_env();
     let config = Config::parse();
     info!(
         listen = %config.listen,

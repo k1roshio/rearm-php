@@ -11,7 +11,13 @@ use Laravel\Octane\ApplicationFactory;
 use Laravel\Octane\ApplicationGateway;
 use Laravel\Octane\CurrentApplication;
 use Laravel\Octane\Events\WorkerStarting;
+use Rearm\Octane\Timing\LaravelExecutionTimer;
+use Rearm\Octane\Timing\OctaneLifecycleProfiler;
+use Rearm\Octane\Timing\ProfilingHttpKernel;
+use Rearm\Octane\Timing\TerminateOptimizingKernel;
+use Rearm\Octane\TimingApplicationGateway;
 use RuntimeException;
+use Symfony\Component\HttpFoundation\Request as SymfonyRequest;
 use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
 use Throwable;
 
@@ -137,6 +143,12 @@ final class Worker
     /** Absolute frame deadline for donor control reads (ns). */
     private const DONOR_FRAME_DEADLINE_NS = 30_000_000_000;
 
+    /** Last msgpack decode duration (µs) when REARM_IPC_TIMING is on. */
+    private int $lastDecodeUs = 0;
+
+    /** @var array{server: int, cookies: int, create: int} */
+    private array $lastHydrateDetailUs = ['server' => 0, 'cookies' => 0, 'create' => 0];
+
     public function __construct(
         private readonly string $appRoot,
         /** Mutable: forked children rebind to a new UDS path. */
@@ -145,6 +157,80 @@ final class Worker
     ) {
         $this->protocol = $protocol ?? new Protocol;
         $this->donorEpoch = random_int(1, PHP_INT_MAX);
+    }
+
+    /**
+     * Path-stage instrumentation level (REARM_IPC_TIMING).
+     * 0 = off (competitive benches), 1 = aggregate IPC/PHP stages,
+     * 2 = + Octane listener detail (optionally sampled).
+     */
+    private static function pathTimingLevel(): int
+    {
+        static $level = null;
+        if ($level === null) {
+            $v = getenv('REARM_IPC_TIMING');
+            if (! is_string($v) || $v === '') {
+                $level = 0;
+            } elseif ($v === '2' || strtolower($v) === 'detail') {
+                $level = 2;
+            } elseif (in_array(strtolower($v), ['1', 'true', 'yes', 'on'], true)) {
+                $level = 1;
+            } else {
+                $level = 0;
+            }
+        }
+
+        return $level;
+    }
+
+    private static function pathTimingEnabled(): bool
+    {
+        return self::pathTimingLevel() >= 1;
+    }
+
+    /** Level-2 listener profiling for this request (respects sample pct). */
+    private static function pathTimingDetailThisRequest(): bool
+    {
+        if (self::pathTimingLevel() < 2) {
+            return false;
+        }
+        $pct = getenv('REARM_IPC_TIMING_SAMPLE_PCT');
+        $pct = is_string($pct) && $pct !== '' ? (int) $pct : 100;
+        if ($pct >= 100) {
+            return true;
+        }
+        if ($pct <= 0) {
+            return false;
+        }
+
+        return random_int(1, 100) <= $pct;
+    }
+
+    private function terminateFastpathEnabled(Application $sandbox): bool
+    {
+        $v = getenv('REARM_OCTANE_TERMINATE_FASTPATH');
+        if (is_string($v) && $v !== '') {
+            return filter_var($v, FILTER_VALIDATE_BOOLEAN);
+        }
+
+        try {
+            return filter_var(
+                $sandbox['config']->get('octane.rearm.terminate_fastpath', true),
+                FILTER_VALIDATE_BOOLEAN,
+            );
+        } catch (Throwable) {
+            return true;
+        }
+    }
+
+    /** @param  array<string, int>  $usByKey  decode/hydrate/octane/laravel/resp/cleanup in µs */
+    private static function attachPathTimingHeader(array &$response, array $usByKey): void
+    {
+        $parts = [];
+        foreach ($usByKey as $key => $us) {
+            $parts[] = $key.'='.$us;
+        }
+        $response['headers']['x-rearm-path-us'] = implode(';', $parts);
     }
 
     /**
@@ -166,7 +252,7 @@ final class Worker
      * Used by echo-worker after injecting a custom request handler via subclassing
      * is not needed — prefer {@see runWithHandler()}.
      *
-     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handle
      */
     public function runWithHandler(callable $handler): int
     {
@@ -289,6 +375,10 @@ final class Worker
             }
         } catch (Throwable $e) {
             fwrite(STDERR, '[rearm-worker] db warm failed: '.$e->getMessage()."\n");
+        }
+
+        if (self::pathTimingEnabled()) {
+            LaravelExecutionTimer::bootstrap($app);
         }
     }
 
@@ -675,7 +765,7 @@ final class Worker
     }
 
     /**
-     * @param  resource  $server
+     * @param  resource  $serve
      * @return resource
      */
     private function listen()
@@ -706,15 +796,15 @@ final class Worker
 
     /**
      * @param  resource  $connection
-     * @param  resource  $server
-     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     * @param  resource  $serve
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handle
      */
     /**
      * Regular HTTP worker path: efficient blocking framing (no select/reaper ticks).
      *
      * @param  resource  $connection
-     * @param  resource  $server
-     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     * @param  resource  $serve
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handle
      */
     private function serveConnection($connection, $server, callable $handler): void
     {
@@ -744,8 +834,8 @@ final class Worker
      * Donor control path: incremental framing with absolute deadline + reaper ticks.
      *
      * @param  resource  $connection
-     * @param  resource  $server
-     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     * @param  resource  $serve
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handle
      */
     private function serveDonorConnection($connection, $server, callable $handler): void
     {
@@ -801,7 +891,7 @@ final class Worker
     /**
      * Donor control plane only — never run the app handler on the shared donor loop.
      *
-     * @param  resource  $server
+     * @param  resource  $serve
      * @param  resource  $connection
      * @return array{status: int, headers: array<string, string>, body: string}|null
      */
@@ -844,23 +934,30 @@ final class Worker
     }
 
     /**
-     * @param  resource  $server
+     * @param  resource  $serve
      * @param  resource  $connection
-     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handle
      * @return array{status: int, headers: array<string, string>, body: string}|null
      */
     private function dispatchRequest(string $payload, $server, $connection, callable $handler): ?array
     {
-        $request = $this->protocol->decodeRequest($payload);
+        if (self::pathTimingEnabled()) {
+            $t0 = hrtime(true);
+            $request = $this->protocol->decodeRequest($payload);
+            $this->lastDecodeUs = (int) ((hrtime(true) - $t0) / 1000);
+        } else {
+            $this->lastDecodeUs = 0;
+            $request = $this->protocol->decodeRequest($payload);
+        }
 
         return $this->dispatchDecodedRequest($request, $server, $connection, $handler);
     }
 
     /**
      * @param  array<string, mixed>  $request
-     * @param  resource  $server
+     * @param  resource  $serve
      * @param  resource  $connection
-     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handler
+     * @param  callable(array): array{status: int, headers: array<string, string>, body: string}  $handle
      * @return array{status: int, headers: array<string, string>, body: string}|null
      */
     private function dispatchDecodedRequest(array $request, $server, $connection, callable $handler): ?array
@@ -920,7 +1017,7 @@ final class Worker
      * Donor/control path: fork a warm child listening on a new UDS.
      *
      * @param  array{headers?: array<string, string>}  $request
-     * @param  resource  $server
+     * @param  resource  $serve
      * @param  resource  $connection
      * @return array{status: int, headers: array<string, string>, body: string}|null
      *         Parent returns a response frame; child returns null after taking over.
@@ -2092,7 +2189,7 @@ final class Worker
     }
 
     /**
-     * Drop cached DB/Redis handles without I/O. Calling disconnect() or
+     * Drop cached DB/Redis handles without I/O. Calling disconnect() o
      * allowing PDO/Redis __destruct after fork hangs on inherited sockets.
      * Orphan the old bags so destructors never run in the child.
      */
@@ -2146,7 +2243,7 @@ final class Worker
                 stream_set_write_buffer($connection, 0);
 
                 try {
-                    $handler = $this->requestHandler
+                    $handler = $this->requestHandle
                         ?? fn (array $request): array => $this->handleLaravelRequest($request);
                     $this->serveConnection($connection, $server, $handler);
                 } finally {
@@ -2182,35 +2279,113 @@ final class Worker
             throw new RuntimeException('Application has not been booted.');
         }
 
-        $request = $this->createRequest($frame);
-
-        if (class_exists(ApplicationGateway::class) && class_exists(CurrentApplication::class)) {
-            return $this->handleViaOctane($request);
+        $timing = self::pathTimingEnabled();
+        $hydrateUs = 0;
+        if ($timing) {
+            $t0 = hrtime(true);
+            $request = $this->createRequest($frame);
+            $hydrateUs = (int) ((hrtime(true) - $t0) / 1000);
+        } else {
+            $request = $this->createRequest($frame);
         }
 
-        return $this->handleViaApplication($request);
+        if (class_exists(ApplicationGateway::class) && class_exists(CurrentApplication::class)) {
+            return $this->handleViaOctane($request, $timing, $hydrateUs);
+        }
+
+        return $this->handleViaApplication($request, $timing, $hydrateUs);
     }
 
     /**
      * @return array{status: int, headers: array<string, string>, body: string}
      */
-    private function handleViaOctane(Request $request): array
+    private function handleViaOctane(Request $request, bool $timing = false, int $hydrateUs = 0): array
     {
         /** @var Application $app */
         $app = $this->app;
 
-        // Same sandbox model as Laravel\Octane\Worker — clone is required for
+        $octaneUs = 0;
+        $laravelUs = 0;
+        $respUs = 0;
+        $cleanupUs = 0;
+        /** @var array{status: int, headers: array<string, string>, body: string}|null $packed */
+        $packed = null;
+
+        // Same sandbox model as Laravel\Octane\Worker — clone is required fo
         // request isolation; we keep the root app (and its PDO) intact.
         CurrentApplication::set($sandbox = clone $app);
-        $gateway = new ApplicationGateway($app, $sandbox);
+
+        /** @var array<string, int> $laravelSpans */
+        $laravelSpans = [];
 
         try {
             // JSON/API bench paths do not echo; skip ob_* unless something leaks.
-            $response = $gateway->handle($request);
-            $gateway->terminate($request, $response);
+            if ($timing) {
+                $tOctane = hrtime(true);
+                $laravelTimer = LaravelExecutionTimer::begin($sandbox);
+                $gateway = new TimingApplicationGateway($app, $sandbox, $laravelTimer);
+                $octaneUs = (int) ((hrtime(true) - $tOctane) / 1000);
 
-            return $this->packSymfonyResponse($response);
+                $tLaravel = hrtime(true);
+                // P1.1b/c — wrap only under TIMING≥1 (not free on TIMING=0).
+                $tResolve = hrtime(true);
+                $innerKernel = $sandbox->make(\Illuminate\Contracts\Http\Kernel::class);
+                if (! $innerKernel instanceof ProfilingHttpKernel) {
+                    $wrapped = new ProfilingHttpKernel($innerKernel, $laravelTimer);
+                    $sandbox->instance(\Illuminate\Contracts\Http\Kernel::class, $wrapped);
+                    $sandbox->instance($innerKernel::class, $wrapped);
+                }
+                $laravelTimer->markKernelResolveUs((int) ((hrtime(true) - $tResolve) / 1000));
+                $octaneProfiler = null;
+                if (self::pathTimingDetailThisRequest()) {
+                    $octaneProfiler = new OctaneLifecycleProfiler;
+                    $octaneProfiler->install($sandbox, $laravelTimer);
+                }
+                try {
+                    try {
+                        $response = $gateway->handle($request);
+                    } catch (Throwable $e) {
+                        $laravelTimer->markException();
+                        throw $e;
+                    }
+                    $laravelTimer->markHandleEnd();
+                    $tTerm = hrtime(true);
+                    $gateway->terminate($request, $response);
+                    $termUs = (int) ((hrtime(true) - $tTerm) / 1000);
+                    $laravelSpans = $laravelTimer->finish($termUs);
+                    if ($octaneProfiler !== null) {
+                        foreach ($octaneProfiler->spansForHeader() as $key => $us) {
+                            $laravelSpans[$key] = $us;
+                        }
+                    }
+                    $laravelUs = (int) ((hrtime(true) - $tLaravel) / 1000);
+
+                    $tResp = hrtime(true);
+                    $packed = $this->packSymfonyResponse($response);
+                    $respUs = (int) ((hrtime(true) - $tResp) / 1000);
+                } finally {
+                    $octaneProfiler?->uninstall($sandbox);
+                }
+            } else {
+                $gateway = new ApplicationGateway($app, $sandbox);
+                if ($this->terminateFastpathEnabled($sandbox)) {
+                    $innerKernel = $sandbox->make(\Illuminate\Contracts\Http\Kernel::class);
+                    if (! $innerKernel instanceof TerminateOptimizingKernel
+                        && ! $innerKernel instanceof ProfilingHttpKernel) {
+                        $wrapped = new TerminateOptimizingKernel($innerKernel);
+                        $sandbox->instance(\Illuminate\Contracts\Http\Kernel::class, $wrapped);
+                        $sandbox->instance($innerKernel::class, $wrapped);
+                    }
+                }
+                $response = $gateway->handle($request);
+                $gateway->terminate($request, $response);
+                $packed = $this->packSymfonyResponse($response);
+            }
         } finally {
+            if ($timing) {
+                $tCleanup = hrtime(true);
+            }
+
             if (method_exists($sandbox, 'flush')) {
                 $sandbox->flush();
             }
@@ -2226,18 +2401,56 @@ final class Worker
 
             CurrentApplication::set($app);
             unset($gateway, $sandbox, $request, $response);
+
+            if ($timing) {
+                $cleanupUs = (int) ((hrtime(true) - $tCleanup) / 1000);
+            }
         }
+
+        if ($packed === null) {
+            throw new RuntimeException('Octane handler produced no response.');
+        }
+
+        if ($timing) {
+            $header = [
+                'decode' => $this->lastDecodeUs,
+                'hydrate' => $hydrateUs,
+                'octane' => $octaneUs,
+                'laravel' => $laravelUs,
+                'resp' => $respUs,
+                'cleanup' => $cleanupUs,
+            ];
+            foreach ($laravelSpans as $key => $us) {
+                $header['l.'.$key] = $us;
+            }
+            $header['h.server'] = $this->lastHydrateDetailUs['server'];
+            $header['h.cookies'] = $this->lastHydrateDetailUs['cookies'];
+            $header['h.create'] = $this->lastHydrateDetailUs['create'];
+            self::attachPathTimingHeader($packed, $header);
+        }
+
+        return $packed;
     }
 
     /**
      * @return array{status: int, headers: array<string, string>, body: string}
      */
-    private function handleViaApplication(Request $request): array
+    private function handleViaApplication(Request $request, bool $timing = false, int $hydrateUs = 0): array
     {
         /** @var Application $app */
         $app = $this->app;
 
+        $laravelUs = 0;
+        $respUs = 0;
+        $cleanupUs = 0;
+        /** @var array{status: int, headers: array<string, string>, body: string}|null $packed */
+        $packed = null;
+
         try {
+            if ($timing) {
+                $tLaravel = hrtime(true);
+            }
+
             if (method_exists($app, 'handleRequest')) {
                 $response = $app->handleRequest($request);
             } else {
@@ -2246,12 +2459,47 @@ final class Worker
                 $kernel->terminate($request, $response);
             }
 
-            return $this->packSymfonyResponse($response);
+            if ($timing) {
+                $laravelUs = (int) ((hrtime(true) - $tLaravel) / 1000);
+                $tResp = hrtime(true);
+                $packed = $this->packSymfonyResponse($response);
+                $respUs = (int) ((hrtime(true) - $tResp) / 1000);
+            } else {
+                $packed = $this->packSymfonyResponse($response);
+            }
         } finally {
+            if ($timing) {
+                $tCleanup = hrtime(true);
+            }
+
             if (method_exists($app, 'forgetInstance')) {
                 $app->forgetInstance('request');
             }
+
+            if ($timing) {
+                $cleanupUs = (int) ((hrtime(true) - $tCleanup) / 1000);
+            }
         }
+
+        if ($packed === null) {
+            throw new RuntimeException('Application handler produced no response.');
+        }
+
+        if ($timing) {
+            self::attachPathTimingHeader($packed, [
+                'decode' => $this->lastDecodeUs,
+                'hydrate' => $hydrateUs,
+                'octane' => 0,
+                'laravel' => $laravelUs,
+                'resp' => $respUs,
+                'cleanup' => $cleanupUs,
+                'h.server' => $this->lastHydrateDetailUs['server'],
+                'h.cookies' => $this->lastHydrateDetailUs['cookies'],
+                'h.create' => $this->lastHydrateDetailUs['create'],
+            ]);
+        }
+
+        return $packed;
     }
 
     /**
@@ -2272,12 +2520,41 @@ final class Worker
         $method = strtoupper($frame['method'] !== '' ? $frame['method'] : 'GET');
         $headers = $frame['headers'];
         $parameters = $frame['form'] ?? [];
-        $cookies = $this->parseCookies($headers['cookie'] ?? $headers['Cookie'] ?? null);
-        $files = $this->createUploadedFiles($frame['files'] ?? []);
-        $server = $this->buildServerBag($method, $uri, $headers, $frame['remote_addr']);
         $content = $frame['body'];
+        $timing = self::pathTimingEnabled();
+        $direct = self::hydrateDirectEnabled();
 
-        $request = Request::create($uri, $method, $parameters, $cookies, $files, $server, $content);
+        if ($timing) {
+            $tCookies = hrtime(true);
+            $cookies = $this->parseCookies($headers['cookie'] ?? $headers['Cookie'] ?? null);
+            $cookiesUs = (int) ((hrtime(true) - $tCookies) / 1000);
+
+            $files = $this->createUploadedFiles($frame['files'] ?? []);
+
+            $tServer = hrtime(true);
+            $server = $this->buildServerBag($method, $uri, $headers, $frame['remote_addr']);
+            $serverUs = (int) ((hrtime(true) - $tServer) / 1000);
+
+            $tCreate = hrtime(true);
+            $request = $direct
+                ? $this->hydrateFromServerBag($method, $uri, $parameters, $cookies, $files, $server, $content)
+                : Request::create($uri, $method, $parameters, $cookies, $files, $server, $content);
+            $createUs = (int) ((hrtime(true) - $tCreate) / 1000);
+
+            $this->lastHydrateDetailUs = [
+                'server' => $serverUs,
+                'cookies' => $cookiesUs,
+                'create' => $createUs,
+            ];
+        } else {
+            $this->lastHydrateDetailUs = ['server' => 0, 'cookies' => 0, 'create' => 0];
+            $cookies = $this->parseCookies($headers['cookie'] ?? $headers['Cookie'] ?? null);
+            $files = $this->createUploadedFiles($frame['files'] ?? []);
+            $server = $this->buildServerBag($method, $uri, $headers, $frame['remote_addr']);
+            $request = $direct
+                ? $this->hydrateFromServerBag($method, $uri, $parameters, $cookies, $files, $server, $content)
+                : Request::create($uri, $method, $parameters, $cookies, $files, $server, $content);
+        }
 
         // Ensure uploaded files are visible as native Laravel uploads (test mode).
         if ($files !== []) {
@@ -2285,6 +2562,68 @@ final class Worker
         }
 
         return $request;
+    }
+
+    /**
+     * Direct Symfony→Illuminate hydration using the already-built $_SERVER bag.
+     * Skips Symfony Request::create() URI validation / re-parse (P1.2 candidate B).
+     *
+     * @param  array<string, string>  $parameters
+     * @param  array<string, string>  $cookies
+     * @param  array<string, UploadedFile|array<int, UploadedFile>>  $files
+     * @param  array<string, mixed>  $server
+     */
+    private function hydrateFromServerBag(
+        string $method,
+        string $uri,
+        array $parameters,
+        array $cookies,
+        array $files,
+        array $server,
+        string $content,
+    ): Request {
+        $query = [];
+        $qs = (string) ($server['QUERY_STRING'] ?? '');
+        if ($qs !== '') {
+            parse_str($qs, $query);
+        } else {
+            $parts = parse_url($uri) ?: [];
+            if (! empty($parts['query'])) {
+                parse_str((string) $parts['query'], $query);
+            }
+        }
+
+        // Match Symfony Request::create parameter bag split.
+        switch ($method) {
+            case 'POST':
+            case 'PUT':
+            case 'DELETE':
+            case 'QUERY':
+            case 'PATCH':
+                $requestBag = $parameters;
+                break;
+            default:
+                if ($parameters !== []) {
+                    $query = array_replace($query, $parameters);
+                }
+                $requestBag = [];
+                break;
+        }
+
+        $base = new SymfonyRequest($query, $requestBag, [], $cookies, [], $server, $content);
+
+        return Request::createFromBase($base);
+    }
+
+    /** P1.2 experimental — OFF by default (TIMING=0 A/B → NO_NET_WIN). */
+    private static function hydrateDirectEnabled(): bool
+    {
+        $v = getenv('REARM_OCTANE_HYDRATE_DIRECT');
+        if (! is_string($v) || $v === '') {
+            return false;
+        }
+
+        return filter_var($v, FILTER_VALIDATE_BOOLEAN);
     }
 
     /**

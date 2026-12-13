@@ -229,6 +229,30 @@ impl Worker {
                     "REARM_TRUSTED_PROXIES",
                     std::env::var("REARM_TRUSTED_PROXIES").unwrap_or_default(),
                 )
+                .env(
+                    "REARM_IPC_TIMING",
+                    std::env::var("REARM_IPC_TIMING").unwrap_or_else(|_| "0".into()),
+                )
+                .env(
+                    "REARM_IPC_TIMING_SAMPLE_PCT",
+                    std::env::var("REARM_IPC_TIMING_SAMPLE_PCT").unwrap_or_else(|_| "100".into()),
+                )
+                .env(
+                    "REARM_OCTANE_FLUSH_FASTPATH",
+                    std::env::var("REARM_OCTANE_FLUSH_FASTPATH").unwrap_or_else(|_| "1".into()),
+                )
+                .env(
+                    "REARM_OCTANE_TERMINATE_FASTPATH",
+                    std::env::var("REARM_OCTANE_TERMINATE_FASTPATH").unwrap_or_else(|_| "0".into()),
+                )
+                .env(
+                    "REARM_OCTANE_GIVE_NEW_BATCH",
+                    std::env::var("REARM_OCTANE_GIVE_NEW_BATCH").unwrap_or_else(|_| "0".into()),
+                )
+                .env(
+                    "REARM_OCTANE_HYDRATE_DIRECT",
+                    std::env::var("REARM_OCTANE_HYDRATE_DIRECT").unwrap_or_else(|_| "0".into()),
+                )
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())

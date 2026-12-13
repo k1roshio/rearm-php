@@ -1,6 +1,7 @@
 use crate::admission::{Admission, AdmissionReject, EgressGuard, RequestGuard};
 use crate::compress::{apply_encoding_headers, maybe_compress, MIN_COMPRESS_BYTES};
 use crate::config::{CompressMode, Config};
+use crate::ipc_timing::{self, Stage};
 use crate::multipart::{self, is_multipart, UploadCleanup};
 use crate::pool::PoolSet;
 use crate::static_files;
@@ -13,6 +14,7 @@ use futures::StreamExt;
 use rearm_protocol::RequestFrame;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::error;
 use uuid::Uuid;
 
@@ -281,8 +283,13 @@ async fn metrics_response(state: AppState, query: Option<&str>) -> Response {
     let q = query.unwrap_or("");
     let include_workers = !query_flag(q, "workers", "0");
     let as_text = query_flag(q, "format", "text");
+    let reset_timing = query_flag(q, "reset_timing", "1");
 
     let value = state.pools.metrics_json(include_workers).await;
+    // Snapshot first, then clear — used for per-path stage benches.
+    if reset_timing {
+        ipc_timing::reset();
+    }
     if as_text {
         return (
             StatusCode::OK,
@@ -350,6 +357,7 @@ async fn dispatch_php(
     req: Request<Body>,
     transport: TransportInfo,
 ) -> anyhow::Result<HandledRequest> {
+    let ingress_t0 = Instant::now();
     let (parts, body) = req.into_parts();
     let route_path = parts.uri.path().to_string();
 
@@ -441,6 +449,11 @@ async fn dispatch_php(
         )
     };
 
+    ipc_timing::record(
+        Stage::HttpIngress,
+        ingress_t0.elapsed().as_nanos() as u64,
+    );
+
     forward_and_respond(
         state,
         route_path,
@@ -460,6 +473,7 @@ async fn dispatch_php_prepared(
     mut req_guard: RequestGuard,
     transport: TransportInfo,
 ) -> anyhow::Result<HandledRequest> {
+    let ingress_t0 = Instant::now();
     let route_path = parts.uri.path().to_string();
 
     if state.pools.is_path_admission_saturated(&route_path) {
@@ -534,6 +548,11 @@ async fn dispatch_php_prepared(
         )
     };
 
+    ipc_timing::record(
+        Stage::HttpIngress,
+        ingress_t0.elapsed().as_nanos() as u64,
+    );
+
     forward_and_respond(
         state,
         route_path,
@@ -559,6 +578,8 @@ async fn forward_and_respond(
         .forward(&route_path, frame, uploads, req_guard)
         .await?;
 
+    let egress_t0 = Instant::now();
+
     // Charge the raw PHP body before defer/compress so parked responses hold budget.
     let raw_len = php_response.body.len();
     req_guard
@@ -577,6 +598,18 @@ async fn forward_and_respond(
     if let Some(total) = take_defer_ms(&mut php_response.headers, state.config.defer_max_ms) {
         park_client(total, state.config.defer_chunk_ms_effective()).await;
     }
+
+    // Ingest PHP path spans then strip so clients never see instrumentation.
+    if let Some((_, v)) = php_response
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-rearm-path-us"))
+    {
+        ipc_timing::ingest_php_path_header(v);
+    }
+    php_response
+        .headers
+        .retain(|k, _| !k.to_ascii_lowercase().starts_with("x-rearm-"));
 
     let mut headers = HeaderMap::new();
     for (k, v) in &php_response.headers {
@@ -642,6 +675,8 @@ async fn forward_and_respond(
     let mut res = Response::new(Body::from(bytes.clone()));
     *res.status_mut() = status;
     *res.headers_mut() = headers;
+
+    ipc_timing::record(Stage::HttpEgress, egress_t0.elapsed().as_nanos() as u64);
 
     Ok(HandledRequest {
         response: res,
