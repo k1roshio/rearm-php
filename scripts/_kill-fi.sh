@@ -25,14 +25,20 @@ if [[ -d "${STATE_DIR}" ]]; then
       fi
       continue
     fi
+    # Identity: "pid run_id" or "pid run_id starttime".
+    expect_starttime=""
     if [[ -n "${identity}" ]]; then
       id_pid="${identity%% *}"
-      id_run="${identity#* }"
+      id_rest="${identity#* }"
+      id_run="${id_rest%% *}"
+      id_st="${id_rest#"${id_run}"}"
+      id_st="${id_st## }"
       if [[ "${id_pid}" != "${pid}" || "${id_run}" != "${run_id}" ]]; then
         echo "FAIL-CLOSED skip kill: identity mismatch file=${identity} pid=${pid} run=${run_id}" >&2
         echo "identity_mismatch ${pid}" >>"${STATE_DIR}/kill-fi.errors"
         continue
       fi
+      expect_starttime="${id_st}"
     fi
     if [[ ! -e "/proc/${pid}" ]]; then
       rm -f "${f}" "${base}.runid" "${base}.identity"
@@ -64,9 +70,10 @@ if [[ -d "${STATE_DIR}" ]]; then
         kill -KILL "${pid}" 2>/dev/null || true
       fi
     fi
-    # Bounded wait after signal — /proc may linger briefly during exit/reap.
-    # Distinguish: /proc gone = dead; successful non-empty env without marker =
-    # identity reuse/cleared; empty env / read error / grep error / zombie = unresolved.
+    # Bounded wait after signal. Cleared only when:
+    #   - /proc gone, or
+    #   - stored starttime present and current starttime differs (PID reuse).
+    # Marker absence alone with same starttime = unresolved (exec ≠ reap).
     dead=0
     unresolved_identity=0
     for _ in $(seq 1 50); do
@@ -74,16 +81,43 @@ if [[ -d "${STATE_DIR}" ]]; then
         dead=1
         break
       fi
-      # Zombie still listed in /proc is not proof of reap for cleanup purposes.
-      if [[ -r "/proc/${pid}/stat" ]]; then
-        # comm may contain spaces/parens; state is first field after final ')'.
-        stat_tail="$(sed 's/.*) //' "/proc/${pid}/stat" 2>/dev/null || true)"
-        state="${stat_tail%% *}"
-        if [[ "${state}" == "Z" ]]; then
-          unresolved_identity=1
-          sleep 0.1
-          continue
+      if [[ ! -r "/proc/${pid}/stat" ]]; then
+        unresolved_identity=1
+        sleep 0.1
+        continue
+      fi
+      # Parse state + starttime after final ')' (field 1 and 20 of tail).
+      if ! stat_tail="$(sed 's/.*) //' "/proc/${pid}/stat" 2>/dev/null)"; then
+        unresolved_identity=1
+        sleep 0.1
+        continue
+      fi
+      if [[ -z "${stat_tail}" ]]; then
+        unresolved_identity=1
+        sleep 0.1
+        continue
+      fi
+      # shellcheck disable=SC2206
+      stat_fields=(${stat_tail})
+      state="${stat_fields[0]:-}"
+      cur_st="${stat_fields[19]:-}"
+      if [[ -z "${state}" || -z "${cur_st}" ]]; then
+        unresolved_identity=1
+        sleep 0.1
+        continue
+      fi
+      if [[ "${state}" == "Z" ]]; then
+        unresolved_identity=1
+        sleep 0.1
+        continue
+      fi
+      if [[ -n "${expect_starttime}" ]]; then
+        if [[ "${cur_st}" != "${expect_starttime}" ]]; then
+          # Confirmed PID reuse — cleared for this run's identity.
+          dead=1
+          break
         fi
+        # Same starttime: still our process (or unresolved). Marker only informs.
       fi
       env_file="/proc/${pid}/environ"
       if [[ ! -r "${env_file}" ]]; then
@@ -98,21 +132,28 @@ if [[ -d "${STATE_DIR}" ]]; then
         continue
       fi
       if [[ -z "${env_dump}" ]]; then
-        # Empty environ while /proc exists ≠ proven death (zombie/empty env).
         unresolved_identity=1
         sleep 0.1
         continue
       fi
-      unresolved_identity=0
+      # here-string avoids pipefail/SIGPIPE with grep -q on large environ.
       grep_rc=0
-      printf '%s\n' "${env_dump}" | grep -Fqx "REARM_FI_RUN_ID=${run_id}" || grep_rc=$?
+      grep -Fqx "REARM_FI_RUN_ID=${run_id}" <<<"${env_dump}" || grep_rc=$?
       if [[ "${grep_rc}" -eq 0 ]]; then
+        unresolved_identity=0
         sleep 0.1
         continue
       elif [[ "${grep_rc}" -eq 1 ]]; then
-        # Successful non-empty read without our marker — reuse/cleared for this run.
-        dead=1
-        break
+        if [[ -n "${expect_starttime}" && "${cur_st}" == "${expect_starttime}" ]]; then
+          # Same identity, marker gone (e.g. exec) — not proven dead.
+          unresolved_identity=1
+          sleep 0.1
+          continue
+        fi
+        # No stored starttime: marker loss alone is weak; treat as unresolved.
+        unresolved_identity=1
+        sleep 0.1
+        continue
       else
         unresolved_identity=1
         sleep 0.1

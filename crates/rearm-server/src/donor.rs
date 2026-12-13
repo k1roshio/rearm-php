@@ -317,46 +317,64 @@ impl ForgetBook {
         }
     }
 
-    /// Convert Reserved → Deferred (same capacity unit). Validate all indexes first;
-    /// on Err the ledger is unchanged.
+    /// Observe all four indexes for `op` (epochs only; no mutation).
+    fn op_epochs(&self, op: &str) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+        let reserved = self.reserved.get(op).copied();
+        let deferred = self.deferred.get(op).map(|e| e.epoch);
+        let inflight = self.inflight.get(op).map(|e| e.epoch);
+        let queued = self
+            .queue
+            .iter()
+            .find(|e| e.operation_id == op)
+            .map(|e| e.epoch);
+        (reserved, deferred, inflight, queued)
+    }
+
+    /// Convert Reserved → Deferred (same capacity unit). Validates all four indexes
+    /// before any mutation; on Err the ledger is unchanged. Same-epoch deferred is
+    /// retained as-is (no silent attempts/next_at overwrite).
     fn defer_entry(&mut self, entry: ForgetEntry) -> Result<(), (ForgetEntry, &'static str)> {
         let op = entry.operation_id.as_str();
-        let convert_reserved = match self.reserved.get(op).copied() {
-            Some(ep) if ep == entry.epoch => true,
-            Some(_) => return Err((entry, "reservation_epoch_mismatch")),
-            None => false,
-        };
-        match self.deferred.get(op) {
-            Some(prev) if prev.epoch != entry.epoch => {
-                return Err((entry, "fork_key_conflict"));
-            }
-            Some(_) => {
-                // Same epoch — replace deferred payload (commit).
-                let op = entry.operation_id.clone();
-                self.deferred.insert(op, entry);
-                return Ok(());
-            }
-            None => {}
-        }
-        if let Some(e) = self.inflight.get(op) {
-            return if e.epoch == entry.epoch {
-                Ok(())
+        let (reserved, deferred, inflight, queued) = self.op_epochs(op);
+        let want = entry.epoch;
+        let foreign = [reserved, deferred, inflight, queued]
+            .into_iter()
+            .flatten()
+            .any(|ep| ep != want);
+        if foreign {
+            let reason = if reserved.is_some_and(|r| r != want) {
+                "reservation_epoch_mismatch"
             } else {
-                Err((entry, "fork_key_conflict"))
+                "fork_key_conflict"
             };
+            return Err((entry, reason));
         }
-        if let Some(e) = self.queue.iter().find(|e| e.operation_id == op) {
-            return if e.epoch == entry.epoch {
-                Ok(())
-            } else {
-                Err((entry, "fork_key_conflict"))
-            };
+        let has_reserved = reserved.is_some();
+        let has_deferred = deferred.is_some();
+        let has_inflight = inflight.is_some();
+        let has_queued = queued.is_some();
+        // Dual same-epoch states beyond reserved→deferred convert = invariant break.
+        let present = u8::from(has_reserved)
+            + u8::from(has_deferred)
+            + u8::from(has_inflight)
+            + u8::from(has_queued);
+        if has_inflight || has_queued {
+            // Already past deferred — obligation present; do not mutate.
+            return Ok(());
         }
-        if !convert_reserved && self.depth() >= Self::CAP {
+        if has_deferred {
+            // Keep existing deferred payload (retry policy owns attempts/next_at).
+            if has_reserved {
+                // Normalize: drop matching reserved token only.
+                self.reserved.remove(op);
+            }
+            return Ok(());
+        }
+        if !has_reserved && self.depth() >= Self::CAP {
             return Err((entry, "capacity"));
         }
-        // Commit: reserved→deferred or new deferred slot.
-        if convert_reserved {
+        let _ = present;
+        if has_reserved {
             self.reserved.remove(op);
         }
         self.deferred.insert(entry.operation_id.clone(), entry);
@@ -392,20 +410,40 @@ impl ForgetBook {
     }
 
     /// Enqueue converting a prior reservation/deferred, or consuming a free slot.
-    /// Validate all indexes / capacity / epochs first; commit only after checks pass.
-    /// On Err the ledger snapshot is unchanged (except proven-retired matching clear).
+    /// Validates all four indexes before mutation. Soft deferred retention is
+    /// `Err((_, "epoch_mismatch_deferred"))` after a successful defer_entry commit.
+    /// Hard Err leaves the ledger unchanged (except proven-retired matching clear).
     fn try_enqueue(&mut self, entry: ForgetEntry) -> Result<(), (ForgetEntry, &'static str)> {
         let op = entry.operation_id.clone();
+        let (reserved, deferred, inflight, queued) = self.op_epochs(&op);
+
         if self.epoch_proven_retired(entry.epoch) {
             // Proven-retired: drop matching-epoch tokens only (commit of retirement).
-            if self.reserved.get(&op).copied() == Some(entry.epoch) {
+            if reserved == Some(entry.epoch) {
                 self.reserved.remove(&op);
             }
-            if self.deferred.get(&op).is_some_and(|e| e.epoch == entry.epoch) {
+            if deferred == Some(entry.epoch) {
                 self.deferred.remove(&op);
             }
+            // Inflight/queue of this epoch stay for claim-guard / claim_due drop.
             return Err((entry, "epoch_retired"));
         }
+
+        // Foreign epoch in any index → conflict (no mutation).
+        let want = entry.epoch;
+        let foreign = [reserved, deferred, inflight, queued]
+            .into_iter()
+            .flatten()
+            .any(|ep| ep != want);
+        if foreign {
+            let reason = if reserved.is_some_and(|r| r != want) {
+                "reservation_epoch_mismatch"
+            } else {
+                "fork_key_conflict"
+            };
+            return Err((entry, reason));
+        }
+
         if self.active_epoch != Some(entry.epoch) {
             let epoch = entry.epoch;
             self.defer_entry(entry)?;
@@ -420,36 +458,35 @@ impl ForgetBook {
             ));
         }
 
-        // --- validate (no mutation) ---
-        let had_reserved = match self.reserved.get(&op).copied() {
-            Some(ep) if ep == entry.epoch => true,
-            Some(_) => return Err((entry, "reservation_epoch_mismatch")),
-            None => false,
-        };
-        let had_deferred = match self.deferred.get(&op) {
-            Some(e) if e.epoch == entry.epoch => true,
-            Some(_) => return Err((entry, "fork_key_conflict")),
-            None => false,
-        };
-        if let Some(e) = self.inflight.get(&op) {
-            return if e.epoch == entry.epoch {
-                Ok(())
-            } else {
-                Err((entry, "fork_key_conflict"))
-            };
+        let had_reserved = reserved == Some(entry.epoch);
+        let had_deferred = deferred == Some(entry.epoch);
+        let had_inflight = inflight == Some(entry.epoch);
+        let had_queued = queued == Some(entry.epoch);
+
+        // Dual same-epoch reserved+deferred without being inflight/queued is OK only
+        // as convert-to-queue; reserved+deferred+inflight/queue = invariant break.
+        if (had_inflight || had_queued) && (had_reserved || had_deferred) {
+            // Normalize: strip stale tokens; obligation already in flight/queue.
+            if had_reserved {
+                self.reserved.remove(&op);
+            }
+            if had_deferred {
+                self.deferred.remove(&op);
+            }
+            return Ok(());
         }
-        if let Some(e) = self.queue.iter().find(|e| e.operation_id == op) {
-            return if e.epoch == entry.epoch {
-                Ok(())
-            } else {
-                Err((entry, "fork_key_conflict"))
-            };
+        if had_inflight || had_queued {
+            return Ok(());
+        }
+        if had_reserved && had_deferred {
+            // Two tokens for one op — refuse rather than guess which wins.
+            return Err((entry, "fork_key_conflict"));
         }
         if !had_reserved && !had_deferred && self.depth() >= Self::CAP {
             return Err((entry, "capacity"));
         }
 
-        // --- commit ---
+        // --- commit: single-state → queued ---
         if had_reserved {
             self.reserved.remove(&op);
         }
@@ -1432,6 +1469,14 @@ impl DonorHandle {
                     epoch,
                     depth = book.depth(),
                     "forget deferred under book→pending transfer (obligation retained)"
+                );
+            }
+            Err((_e, "epoch_retired")) => {
+                pending.remove(operation_id);
+                warn!(
+                    %operation_id,
+                    epoch,
+                    "forget transfer skipped: epoch proven retired"
                 );
             }
             Err((_e, reason @ ("reservation_epoch_mismatch" | "fork_key_conflict"))) => {
@@ -2916,6 +2961,11 @@ impl DonorHandle {
         Ok(last)
     }
 
+    /// Complete a committed warm attach + FORGET handoff.
+    ///
+    /// `Ok` means pending retired (queued, deferred, or proven-retired). `Err` means
+    /// StaleCompletion **or** ledger conflict/capacity with pending retained and warm
+    /// fenced — caller must not treat that as clean `fork_ops++`.
     fn finish_op_committed(
         &self,
         target: &mut Worker,
@@ -2962,24 +3012,39 @@ impl DonorHandle {
                 drop(pending);
                 drop(book);
                 self.wake.notify_one();
+                Ok(())
             }
             Err((_e, "epoch_mismatch_deferred")) => {
+                // Soft deferred: obligation retained in ledger; attach may complete.
                 let _ = target.clear_fork_resolving_only(operation_id);
                 pending.remove(operation_id);
                 warn!(%operation_id, epoch = forget_epoch, "commit forget deferred");
+                Ok(())
+            }
+            Err((_e, "epoch_retired")) => {
+                // Proven epoch death — FORGET not required; retire pending.
+                let _ = target.clear_fork_resolving_only(operation_id);
+                pending.remove(operation_id);
+                warn!(%operation_id, epoch = forget_epoch, "commit forget skipped: epoch proven retired");
+                Ok(())
             }
             Err((_e, reason @ ("reservation_epoch_mismatch" | "fork_key_conflict"))) => {
                 self.raise_warm_conflict_fence();
                 drop(pending);
                 drop(book);
                 Self::log_warm_conflict_fence(operation_id, forget_epoch, reason);
+                Err(anyhow!(
+                    "forget handoff {reason} on commit op={operation_id}; pending retained, warm fenced"
+                ))
             }
             Err((_e, reason)) => {
                 self.forget_dropped.fetch_add(1, Ordering::Relaxed);
                 warn!(%operation_id, %reason, "commit forget rejected (pending retained)");
+                Err(anyhow!(
+                    "forget handoff rejected ({reason}) on commit op={operation_id}; pending retained"
+                ))
             }
         }
-        Ok(())
     }
 
     /// Local NeverSent only: pending exists, fork_sent=false, matching token.
@@ -3085,24 +3150,37 @@ impl DonorHandle {
                     drop(pending);
                     drop(book);
                     self.wake.notify_one();
+                    return Ok(());
                 }
                 Err((_e, "epoch_mismatch_deferred")) => {
                     pending.remove(operation_id);
                     target.clear_failed_attach();
                     warn!(%operation_id, epoch = forget_epoch, "abort forget deferred");
+                    return Ok(());
+                }
+                Err((_e, "epoch_retired")) => {
+                    pending.remove(operation_id);
+                    target.clear_failed_attach();
+                    warn!(%operation_id, epoch = forget_epoch, "abort forget skipped: epoch proven retired");
+                    return Ok(());
                 }
                 Err((_e, reason @ ("reservation_epoch_mismatch" | "fork_key_conflict"))) => {
                     self.raise_warm_conflict_fence();
                     drop(pending);
                     drop(book);
                     Self::log_warm_conflict_fence(operation_id, forget_epoch, reason);
+                    return Err(anyhow!(
+                        "forget handoff {reason} on abort op={operation_id}; pending retained, warm fenced"
+                    ));
                 }
                 Err((_e, reason)) => {
                     self.forget_dropped.fetch_add(1, Ordering::Relaxed);
                     warn!(%operation_id, %reason, "abort forget rejected (pending retained)");
+                    return Err(anyhow!(
+                        "forget handoff rejected ({reason}) on abort op={operation_id}; pending retained"
+                    ));
                 }
             }
-            return Ok(());
         }
         // Non-terminal: pending-only (no book) — no ABBA.
         {
@@ -4081,6 +4159,87 @@ mod tests {
         assert_eq!(book.reserved.get("op"), Some(&2));
         assert_eq!(book.deferred.get("op").map(|e| e.epoch), Some(1));
         assert_eq!(ledger_snap(&book), before);
+    }
+
+    #[test]
+    fn forget_same_epoch_dual_reserved_deferred_conflicts() {
+        let mut book = ForgetBook::default();
+        book.set_active_epoch(1).unwrap();
+        book.reserved.insert("op".into(), 1);
+        book.deferred.insert(
+            "op".into(),
+            ForgetEntry {
+                operation_id: "op".into(),
+                epoch: 1,
+                attempts: 3,
+                next_at: Instant::now(),
+            },
+        );
+        let err = book.try_enqueue(ForgetEntry {
+            operation_id: "op".into(),
+            epoch: 1,
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        assert!(matches!(err, Err((_, "fork_key_conflict"))));
+        assert_eq!(book.reserved.get("op"), Some(&1));
+        assert_eq!(book.deferred.get("op").map(|e| e.attempts), Some(3));
+        assert!(book.queue.is_empty());
+    }
+
+    #[test]
+    fn forget_defer_keeps_existing_attempts_and_strips_reserved() {
+        let mut book = ForgetBook::default();
+        book.set_active_epoch(1).unwrap();
+        book.reserved.insert("op".into(), 1);
+        let next = Instant::now() + Duration::from_secs(5);
+        book.deferred.insert(
+            "op".into(),
+            ForgetEntry {
+                operation_id: "op".into(),
+                epoch: 1,
+                attempts: 4,
+                next_at: next,
+            },
+        );
+        book.defer_entry(ForgetEntry {
+            operation_id: "op".into(),
+            epoch: 1,
+            attempts: 0,
+            next_at: Instant::now(),
+        })
+        .unwrap();
+        assert!(!book.reserved.contains_key("op"));
+        let d = book.deferred.get("op").unwrap();
+        assert_eq!(d.attempts, 4);
+        assert_eq!(d.next_at, next);
+    }
+
+    #[test]
+    fn forget_enqueue_normalizes_stale_tokens_when_inflight() {
+        let mut book = ForgetBook::default();
+        book.set_active_epoch(1).unwrap();
+        book.reserved.insert("op".into(), 1);
+        book.inflight.insert(
+            "op".into(),
+            ForgetEntry {
+                operation_id: "op".into(),
+                epoch: 1,
+                attempts: 1,
+                next_at: Instant::now(),
+            },
+        );
+        book.try_enqueue(ForgetEntry {
+            operation_id: "op".into(),
+            epoch: 1,
+            attempts: 0,
+            next_at: Instant::now(),
+        })
+        .unwrap();
+        assert!(!book.reserved.contains_key("op"));
+        assert!(book.inflight.contains_key("op"));
+        assert!(book.queue.is_empty());
+        assert_eq!(book.depth(), 1);
     }
 
     #[test]

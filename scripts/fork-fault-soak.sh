@@ -113,21 +113,7 @@ echo "==> starting rearm-server (fork_scale=true min=1 max=6) run_id=${RUN_ID} o
 SERVER_PID=$!
 printf '%s\n' "${SERVER_PID}" >"${STATE_DIR}/fault-soak-${PORT}.pid"
 printf '%s\n' "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.runid"
-# Identity file pairs PID with run-id for scoped kill (PID reuse safe).
-printf '%s %s\n' "${SERVER_PID}" "${RUN_ID}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
-
-ready=0
-for _ in $(seq 1 100); do
-  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-    fail_keep "server died during boot"
-  fi
-  if curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  sleep 0.25
-done
-[[ "${ready}" -eq 1 ]] || fail_keep "health timeout"
+# Provisional identity (pid + run-id); starttime filled after health + proc_starttime.
 
 # /proc/<pid>/stat starttime after final ')' (field 20 1-indexed) — safe with spaces in comm.
 proc_starttime() {
@@ -145,6 +131,24 @@ after = stat.rsplit(")", 1)[-1].split()
 print(after[19] if len(after) > 19 else "")
 PY
 }
+
+ready=0
+for _ in $(seq 1 100); do
+  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+    fail_keep "server died during boot"
+  fi
+  if curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/health" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${ready}" -eq 1 ]] || fail_keep "health timeout"
+
+BOOT_ST="$(proc_starttime "${SERVER_PID}" || true)"
+[[ -n "${BOOT_ST}" ]] || fail_keep "could not read server starttime after health"
+# Identity: pid run_id starttime — kill-fi requires starttime change or /proc gone.
+printf '%s %s %s\n' "${SERVER_PID}" "${RUN_ID}" "${BOOT_ST}" >"${STATE_DIR}/fault-soak-${PORT}.identity"
 
 fetch_metrics() {
   curl -sf "${CURL_CONNECT[@]}" "http://127.0.0.1:${PORT}/__rearm/metrics" >"${METRICS_JSON}"
